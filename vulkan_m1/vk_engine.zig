@@ -3282,31 +3282,51 @@ pub const VkQwen4Engine = struct {
         @memset(perm, false);
         eng.ec.perm_pinned = perm;
 
-        const per_exp: usize = if (eng.ec.q2_pack_buf_fd >= 0) 1 else 3 * (eng.ec.io_chunks + 1);
-        const max_batch: usize = @max(@as(usize, 1), eng.ec.miss_jobs.len / per_exp);
+        // Conservative worst-case jobs per expert (covers non-packed layers including MTP layer 40).
+        const max_jobs_per_exp: usize = 3 * @max(@as(usize, 1), eng.ec.io_chunks);
         var n_jobs: usize = 0;
-        var in_batch: usize = 0;
+        var batch_start: usize = 0;
         var pinned_n: usize = 0;
+        var io_failed = false;
+
+        const rollbackBatch = struct {
+            fn run(ec: *ExpertCache, from: usize, to: usize) void {
+                for (from..to) |sl| {
+                    const k = ec.slot_key[sl];
+                    if (k >= 0) ec.key_to_slot[@intCast(k)] = -1;
+                    ec.slot_key[sl] = -1;
+                    ec.perm_pinned[sl] = false;
+                }
+            }
+        }.run;
+
         for (hot) |entry| {
             const layer: usize = entry.key / 256;
             const eid: u32 = entry.key % 256;
             if (layer >= n_layers or eng.ec.key_to_slot[entry.key] >= 0) continue;
             const slot: usize = pinned_n;
             if (slot >= eng.ec.slots - min_free) break;
+            if (n_jobs + max_jobs_per_exp > eng.ec.miss_jobs.len) {
+                eng.ec.runJobs(&eng.r, n_jobs) catch {
+                    rollbackBatch(&eng.ec, batch_start, pinned_n);
+                    pinned_n = batch_start;
+                    io_failed = true;
+                    break;
+                };
+                n_jobs = 0;
+                batch_start = pinned_n;
+            }
             eng.ec.slot_key[slot] = @intCast(entry.key);
             eng.ec.key_to_slot[entry.key] = @intCast(slot);
             eng.ec.perm_pinned[slot] = true;
             eng.ec.enqueueExpert(layer, eid, slot, false, &n_jobs);
             pinned_n += 1;
-            in_batch += 1;
-            if (in_batch == max_batch) {
-                eng.ec.runJobs(&eng.r, n_jobs) catch break;
-                n_jobs = 0;
-                in_batch = 0;
-            }
         }
-        if (n_jobs > 0) {
-            eng.ec.runJobs(&eng.r, n_jobs) catch {};
+        if (!io_failed and n_jobs > 0) {
+            eng.ec.runJobs(&eng.r, n_jobs) catch {
+                rollbackBatch(&eng.ec, batch_start, pinned_n);
+                pinned_n = batch_start;
+            };
         }
         eng.ec.perm_pinned_count = pinned_n;
         std.debug.print("[vk_pin] pinned {d}/{d} slots ({d}% cap) from {s}\n", .{ pinned_n, eng.ec.slots, pin_pct, heat_path });

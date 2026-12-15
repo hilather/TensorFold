@@ -459,7 +459,9 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
                     eng.mtpSaveLastStreams(1);
                     has_draft = false;
                 }
-                pacer.paceAfterEmit(2, &stopped, &perf.global_pace_tps_bits, {}, perf.monotonicNowNs, perf.posixSleepNs);
+                if (generated.items.len < max_tokens and !isEos(next_tok, eos_im_end, eos_eot)) {
+                    pacer.paceAfterEmit(2, &stopped, &perf.global_pace_tps_bits, {}, perf.monotonicNowNs, perf.posixSleepNs);
+                }
                 t_last = nowNs();
                 publishStats(generated.items.len, t_first, t_last, prefill_toks, prefill_ms, eng.mtp_accepted - acc0, eng.mtp_rejected - rej0, eng.ec.hits -| hits0, eng.ec.misses -| misses0, tok_ns[0..n_tok_ns], eng.ec.perm_pinned_count, eng.ec.slots);
             } else {
@@ -471,7 +473,9 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
                     eng.mtpSaveLastStreams(0);
                     has_draft = false;
                 }
-                pacer.paceAfterEmit(1, &stopped, &perf.global_pace_tps_bits, {}, perf.monotonicNowNs, perf.posixSleepNs);
+                if (generated.items.len < max_tokens and !isEos(next_tok, eos_im_end, eos_eot)) {
+                    pacer.paceAfterEmit(1, &stopped, &perf.global_pace_tps_bits, {}, perf.monotonicNowNs, perf.posixSleepNs);
+                }
                 t_last = nowNs();
                 publishStats(generated.items.len, t_first, t_last, prefill_toks, prefill_ms, eng.mtp_accepted - acc0, eng.mtp_rejected - rej0, eng.ec.hits -| hits0, eng.ec.misses -| misses0, tok_ns[0..n_tok_ns], eng.ec.perm_pinned_count, eng.ec.slots);
             }
@@ -499,7 +503,9 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
             if (do_sha) sha.update(std.mem.sliceAsBytes(eng.b_logits.asU16()[0..eng.VOCAB]));
         }
     }
-    eng.saveHeatFile(a);
+    if (generated.items.len > 0 or prefill_toks > 0) {
+        eng.saveHeatFile(a);
+    }
     var digest: [32]u8 = undefined;
     sha.final(&digest);
     if (std.c.getenv("TF_VK_PRINT_IDS")) |ep| {
