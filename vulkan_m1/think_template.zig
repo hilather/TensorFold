@@ -154,6 +154,68 @@ pub fn decodePreservingThink(
     return out.toOwnedSlice(a);
 }
 
+/// Incremental streaming decoder that caches everything up through the last `<think>` or `</think>`
+/// boundary, avoiding O(N^2) re-decoding of a long thinking block once the answer begins streaming.
+pub const StreamDecoder = struct {
+    tokenizer: *const tok.Tokenizer,
+    think_start: ?u32,
+    think_end: ?u32,
+    thinking_enabled: bool,
+    prefix: std.ArrayList(u8) = .empty,
+    prefix_tok_end: usize = 0,
+    started: bool = false,
+    out_buf: std.ArrayList(u8) = .empty,
+
+    pub fn init(tokenizer: *const tok.Tokenizer, thinking_enabled: bool) StreamDecoder {
+        return .{
+            .tokenizer = tokenizer,
+            .think_start = tokenizer.specialTokenId("<think>"),
+            .think_end = tokenizer.specialTokenId("</think>"),
+            .thinking_enabled = thinking_enabled,
+        };
+    }
+
+    pub fn deinit(self: *StreamDecoder, a: std.mem.Allocator) void {
+        self.prefix.deinit(a);
+        self.out_buf.deinit(a);
+    }
+
+    /// Returns a borrowed slice of the full cumulative UTF-8 text for `ids[0..n]` (valid until next call).
+    pub fn decode(self: *StreamDecoder, a: std.mem.Allocator, ids: []const u32) ![]const u8 {
+        if (!self.started and self.thinking_enabled) {
+            self.started = true;
+            const starts_with_think = ids.len > 0 and self.think_start != null and ids[0] == self.think_start.?;
+            if (!starts_with_think) {
+                try self.prefix.appendSlice(a, "<think>");
+            }
+        }
+        // Advance cached prefix across any newly arrived <think> or </think> token boundaries.
+        var idx = self.prefix_tok_end;
+        while (idx < ids.len) : (idx += 1) {
+            const id = ids[idx];
+            const is_start = self.think_start != null and id == self.think_start.?;
+            const is_end = self.think_end != null and id == self.think_end.?;
+            if (is_start or is_end) {
+                if (idx > self.prefix_tok_end) {
+                    const seg = try self.tokenizer.decode(a, ids[self.prefix_tok_end..idx], true);
+                    defer a.free(seg);
+                    try self.prefix.appendSlice(a, seg);
+                }
+                try self.prefix.appendSlice(a, if (is_start) "<think>" else "</think>");
+                self.prefix_tok_end = idx + 1;
+            }
+        }
+        self.out_buf.clearRetainingCapacity();
+        try self.out_buf.appendSlice(a, self.prefix.items);
+        if (self.prefix_tok_end < ids.len) {
+            const tail = try self.tokenizer.decode(a, ids[self.prefix_tok_end..], true);
+            defer a.free(tail);
+            try self.out_buf.appendSlice(a, tail);
+        }
+        return self.out_buf.items;
+    }
+};
+
 test "ReasoningEffort.parse handles valid and invalid values" {
     try std.testing.expectEqual(ReasoningEffort.off, ReasoningEffort.parse(null));
     try std.testing.expectEqual(ReasoningEffort.off, ReasoningEffort.parse(""));

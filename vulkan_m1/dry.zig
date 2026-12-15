@@ -54,11 +54,49 @@ pub const Config = struct {
     }
 };
 
+/// Reusable heap-friendly scratch buffer for `computeCandidatesWithScratch`.
+/// Eliminates ~100 KB of per-token stack usage and turns candidate deduplication from O(N*K) to O(N)
+/// via a generation-stamped open-addressed hash table (zero full-table clears per token).
+pub const Scratch = struct {
+    pub const HT_SIZE: usize = 8192; // power of 2, > 2 * MAX_WINDOW
+    pub const HT_MASK: usize = HT_SIZE - 1;
+
+    hist_buf: [MAX_WINDOW]u32 = undefined,
+    rev: [MAX_WINDOW]u32 = undefined,
+    z: [MAX_WINDOW]u32 = undefined,
+    cand_ids: [MAX_WINDOW]u32 = undefined,
+    cand_lens: [MAX_WINDOW]u32 = undefined,
+    ht_gen: [HT_SIZE]u32 = @splat(0),
+    ht_idx: [HT_SIZE]u16 = undefined,
+    gen: u32 = 0,
+    all: [MAX_WINDOW]Candidate = undefined,
+
+    fn nextGen(self: *Scratch) u32 {
+        self.gen +%= 1;
+        if (self.gen == 0) {
+            @memset(&self.ht_gen, 0);
+            self.gen = 1;
+        }
+        return self.gen;
+    }
+};
+
 fn isBreaker(tok: u32, breakers: []const u32) bool {
     for (breakers) |b| {
         if (b == tok) return true;
     }
     return false;
+}
+
+/// Convenience wrapper for tests/host callers without a persistent `Scratch`.
+pub fn computeCandidates(
+    history: []const u32,
+    breakers: []const u32,
+    cfg: Config,
+    out: *[MAX_CANDIDATES]Candidate,
+) []Candidate {
+    var scratch: Scratch = .{};
+    return computeCandidatesWithScratch(history, breakers, cfg, out, &scratch);
 }
 
 /// Compute DRY penalty candidates for the next token after `history` (using the last `cfg.penalty_last_n` tokens).
@@ -67,11 +105,12 @@ fn isBreaker(tok: u32, breakers: []const u32) bool {
 /// `penalty = min(MAX_PENALTY, cfg.multiplier * cfg.base^(L - cfg.allowed_length))` using the
 /// longest matching suffix `L` for that `cand`.
 /// Returns the slice of `out` populated (at most `MAX_CANDIDATES`), sorted by `token_id` ascending.
-pub fn computeCandidates(
+pub fn computeCandidatesWithScratch(
     history: []const u32,
     breakers: []const u32,
     cfg: Config,
     out: *[MAX_CANDIDATES]Candidate,
+    scratch: *Scratch,
 ) []Candidate {
     if (!cfg.enabled() or cfg.penalty_last_n == 0) return out[0..0];
     if (history.len < cfg.allowed_length + 1) return out[0..0];
@@ -85,22 +124,17 @@ pub fn computeCandidates(
 
     // Reversed window `rev[0] = win[win.len - 1]`, `rev[k] = win[win.len - 1 - k]`.
     // Find max suffix length without a breaker starting from rev[0].
-    var rev: [MAX_WINDOW]u32 = undefined;
-    var brk: [MAX_WINDOW]bool = undefined;
+    const rev = &scratch.rev;
     var max_pat: usize = win.len;
     for (0..win.len) |k| {
         const t = win[win.len - 1 - k];
         rev[k] = t;
-        const is_b = isBreaker(t, breakers);
-        brk[k] = is_b;
-        if (is_b and max_pat == win.len) max_pat = k;
+        if (max_pat == win.len and isBreaker(t, breakers)) max_pat = k;
     }
     if (max_pat < cfg.allowed_length) return out[0..0];
 
-    // Z-algorithm on `rev[0..win.len]`, where a match never crosses a sequence breaker (`brk`).
-    // Because rev[0..max_pat] has no breakers, any match `rev[j] == rev[i + j]` for `j < max_pat`
-    // is automatically breaker-free on both sides!
-    var z: [MAX_WINDOW]u32 = undefined;
+    // Z-algorithm on `rev[0..win.len]`, bounded by `max_pat` so matches never cross a breaker.
+    const z = &scratch.z;
     z[0] = 0;
     var l: usize = 0;
     var r: usize = 0;
@@ -119,11 +153,12 @@ pub fn computeCandidates(
         }
     }
 
-    // Collect max match length per candidate following token.
-    // Position `i >= 1` in `rev` corresponds to index `pos = win.len - 1 - i` in `win`.
-    // The token immediately following `win[pos]` is `cand = win[pos + 1] = rev[i - 1]`.
-    var cand_ids: [MAX_WINDOW]u32 = undefined;
-    var cand_lens: [MAX_WINDOW]u32 = undefined;
+    // Collect max match length per candidate following token in O(1) via generation-stamped hash table.
+    const gen = scratch.nextGen();
+    const cand_ids = &scratch.cand_ids;
+    const cand_lens = &scratch.cand_lens;
+    const ht_gen = &scratch.ht_gen;
+    const ht_idx = &scratch.ht_idx;
     var n_cands: usize = 0;
 
     for (1..win.len) |i| {
@@ -131,25 +166,28 @@ pub fn computeCandidates(
         if (match_len < cfg.allowed_length) continue;
         const cand = rev[i - 1];
         if (isBreaker(cand, breakers)) continue;
-        // Update max match_len for `cand`
-        var found = false;
-        for (0..n_cands) |ci| {
-            if (cand_ids[ci] == cand) {
-                if (match_len > cand_lens[ci]) cand_lens[ci] = match_len;
-                found = true;
+        var slot: usize = @as(usize, (cand *% 2654435761) >> 19) & Scratch.HT_MASK;
+        while (true) {
+            if (ht_gen[slot] != gen) {
+                ht_gen[slot] = gen;
+                ht_idx[slot] = @intCast(n_cands);
+                cand_ids[n_cands] = cand;
+                cand_lens[n_cands] = match_len;
+                n_cands += 1;
                 break;
             }
-        }
-        if (!found) {
-            cand_ids[n_cands] = cand;
-            cand_lens[n_cands] = match_len;
-            n_cands += 1;
+            const ci: usize = ht_idx[slot];
+            if (cand_ids[ci] == cand) {
+                if (match_len > cand_lens[ci]) cand_lens[ci] = match_len;
+                break;
+            }
+            slot = (slot + 1) & Scratch.HT_MASK;
         }
     }
 
     if (n_cands == 0) return out[0..0];
 
-    var all: [MAX_WINDOW]Candidate = undefined;
+    const all = &scratch.all;
     for (0..n_cands) |ci| {
         const exp_u: u32 = cand_lens[ci] - cfg.allowed_length;
         const raw_pen: f64 = @as(f64, cfg.multiplier) * std.math.pow(f64, @as(f64, cfg.base), @as(f64, @floatFromInt(exp_u)));

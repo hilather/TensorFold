@@ -2171,6 +2171,7 @@ pub const VkQwen4Engine = struct {
     dry_cfg: dry.Config = .{},
     dry_breakers: [16]u32 = @splat(0),
     dry_n_breakers: usize = 0,
+    dry_scratch: ?*dry.Scratch = null,
 
     s_route_topk_t1: i32 = -1,
     s_moe_gus_t1: i32 = -1,
@@ -3061,6 +3062,7 @@ pub const VkQwen4Engine = struct {
             eng.a.free(k.pin_list);
             eng.a.free(k.n_uniq);
         }
+        if (eng.dry_scratch) |ds| eng.a.destroy(ds);
         eng.ec.deinit(eng.a);
         eng.ple_policy.deinit();
         eng.r.close();
@@ -3245,7 +3247,13 @@ pub const VkQwen4Engine = struct {
         const win_cap = @min(@as(usize, eng.dry_cfg.penalty_last_n), dry.MAX_WINDOW);
         if (win_cap == 0 or need_total < eng.dry_cfg.allowed_length + 1) return 0;
 
-        var hist_buf: [dry.MAX_WINDOW]u32 = undefined;
+        const scratch = eng.dry_scratch orelse blk: {
+            const s = eng.a.create(dry.Scratch) catch return 0;
+            s.* = .{};
+            eng.dry_scratch = s;
+            break :blk s;
+        };
+        const hist_buf = &scratch.hist_buf;
         const take_total = @min(need_total, win_cap);
         const start_total = need_total - take_total;
         var out_i: usize = 0;
@@ -3262,7 +3270,7 @@ pub const VkQwen4Engine = struct {
         }
 
         var cands: [dry.MAX_CANDIDATES]dry.Candidate = undefined;
-        const list = dry.computeCandidates(hist_buf[0..out_i], eng.dry_breakers[0..eng.dry_n_breakers], eng.dry_cfg, &cands);
+        const list = dry.computeCandidatesWithScratch(hist_buf[0..out_i], eng.dry_breakers[0..eng.dry_n_breakers], eng.dry_cfg, &cands, scratch);
         if (list.len == 0) return 0;
         const slot_bytes = dry.MAX_CANDIDATES * @sizeOf(dry.Candidate);
         const dst_bytes = eng.b_dry.ptr[slot * slot_bytes ..][0 .. list.len * @sizeOf(dry.Candidate)];
@@ -3482,7 +3490,8 @@ pub const VkQwen4Engine = struct {
     pub fn stepPair(eng: *VkQwen4Engine, tok0: u32, tok1: u32, force_accept: ?bool, want_logits: bool) !struct { id0: u32, id1: u32, accepted: bool } {
         if (eng.pos + 1 >= eng.MAX_CTX) return error.ContextOverflow;
         const dry_n0: u32 = if (want_logits) eng.prepareDrySlot(0, &.{tok0}) else 0;
-        const dry_n1: u32 = if (want_logits) eng.prepareDrySlot(1, &.{ tok0, tok1 }) else 0;
+        const need_slot1_dry = want_logits and (force_accept == null or force_accept.?);
+        const dry_n1: u32 = if (need_slot1_dry) eng.prepareDrySlot(1, &.{ tok0, tok1 }) else 0;
         var emb0: [4096]u8 = undefined;
         var emb1: [4096]u8 = undefined;
         const raw0 = try tensor_bytes.slice(&eng.r, "model.language_model.embed_tokens.weight", @as(usize, tok0) * eng.D * 2, eng.D * 2, emb0[0 .. eng.D * 2]);
@@ -3842,6 +3851,10 @@ pub const VkQwen4Engine = struct {
                         var page_fd: std.c.fd_t = -1;
                         var page_off: u64 = std.math.maxInt(u64);
                         var page_valid: usize = 0;
+                        var sc_page_buf: [4096]u8 = undefined;
+                        var sc_page_fd: std.c.fd_t = -1;
+                        var sc_page_off: u64 = std.math.maxInt(u64);
+                        var sc_page_valid: usize = 0;
                         var tmp_raw: [512]u8 = undefined;
                         var tmp_sc: [64]u8 = undefined;
                         const row_bytes: usize = if (self.ple_info.format == .nvfp4) self.head_w / 2 else self.head_w;
@@ -3890,13 +3903,37 @@ pub const VkQwen4Engine = struct {
                             }
                             if (self.ple_info.format == .nvfp4) {
                                 const sc_off: u64 = sloc.s_base + @as(u64, row) * sc_bytes;
-                                const tio1: u64 = if (self.do_prof) nowNs() else 0;
-                                if (!preadAll(sloc.s_fd, tmp_sc[0..sc_bytes], sc_off)) {
-                                    self.err_flag.store(2, .release);
-                                    return;
+                                const spg_off: u64 = sc_off & ~@as(u64, 4095);
+                                const sc_in_pg: usize = @intCast(sc_off - spg_off);
+                                var sc_slice: []const u8 = undefined;
+                                if (sc_in_pg + sc_bytes <= 4096 and sloc.s_fd == sc_page_fd and spg_off == sc_page_off and sc_in_pg + sc_bytes <= sc_page_valid) {
+                                    sc_slice = sc_page_buf[sc_in_pg..][0..sc_bytes];
+                                } else if (sc_in_pg + sc_bytes <= 4096) {
+                                    const tio1: u64 = if (self.do_prof) nowNs() else 0;
+                                    if (preadAll(sloc.s_fd, &sc_page_buf, spg_off)) {
+                                        if (self.do_prof) _ = self.io_ns.fetchAdd(nowNs() - tio1, .monotonic);
+                                        sc_page_fd = sloc.s_fd;
+                                        sc_page_off = spg_off;
+                                        sc_page_valid = sc_page_buf.len;
+                                        sc_slice = sc_page_buf[sc_in_pg..][0..sc_bytes];
+                                    } else {
+                                        if (!preadAll(sloc.s_fd, tmp_sc[0..sc_bytes], sc_off)) {
+                                            self.err_flag.store(2, .release);
+                                            return;
+                                        }
+                                        if (self.do_prof) _ = self.io_ns.fetchAdd(nowNs() - tio1, .monotonic);
+                                        sc_slice = tmp_sc[0..sc_bytes];
+                                    }
+                                } else {
+                                    const tio1: u64 = if (self.do_prof) nowNs() else 0;
+                                    if (!preadAll(sloc.s_fd, tmp_sc[0..sc_bytes], sc_off)) {
+                                        self.err_flag.store(2, .release);
+                                        return;
+                                    }
+                                    if (self.do_prof) _ = self.io_ns.fetchAdd(nowNs() - tio1, .monotonic);
+                                    sc_slice = tmp_sc[0..sc_bytes];
                                 }
-                                if (self.do_prof) _ = self.io_ns.fetchAdd(nowNs() - tio1, .monotonic);
-                                ple_decode.decodeNvfp4Row(raw_slice, tmp_sc[0..sc_bytes], self.ple_info.scale, conv_row[0..self.head_w]);
+                                ple_decode.decodeNvfp4Row(raw_slice, sc_slice, self.ple_info.scale, conv_row[0..self.head_w]);
                             } else {
                                 for (0..self.head_w) |k| {
                                     conv_row[k] = self.ple_lut[raw_slice[k]];

@@ -333,6 +333,8 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
 
     var generated: std.ArrayList(u32) = .empty;
     defer generated.deinit(a);
+    var stream_dec = think_template.StreamDecoder.init(&tokenizer, thinking_enabled);
+    defer stream_dec.deinit(a);
 
     var t_first: u64 = 0;
     var t_last: u64 = 0;
@@ -347,8 +349,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
             if (isEos(next_tok, eos_im_end, eos_eot)) break;
 
             try generated.append(a, next_tok);
-            const text0 = try think_template.decodePreservingThink(a, &tokenizer, generated.items, thinking_enabled);
-            defer a.free(text0);
+            const text0 = try stream_dec.decode(a, generated.items);
             callback(ctx, text0.ptr, text0.len);
             t_last = nowNs();
             if (t_first == 0) t_first = t_last;
@@ -371,8 +372,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
             if (pr.accepted) {
                 // draft_tok == pr.id0 (already verified non-EOS and within max_tokens!)
                 try generated.append(a, pr.id0);
-                const text1 = try think_template.decodePreservingThink(a, &tokenizer, generated.items, thinking_enabled);
-                defer a.free(text1);
+                const text1 = try stream_dec.decode(a, generated.items);
                 callback(ctx, text1.ptr, text1.len);
                 t_last = nowNs();
                 if (n_tok_ns < tok_ns.len) {
@@ -406,8 +406,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
             if (isEos(next_tok, eos_im_end, eos_eot)) break;
 
             try generated.append(a, next_tok);
-            const text = try think_template.decodePreservingThink(a, &tokenizer, generated.items, thinking_enabled);
-            defer a.free(text);
+            const text = try stream_dec.decode(a, generated.items);
             callback(ctx, text.ptr, text.len);
             t_last = nowNs();
             if (t_first == 0) t_first = t_last;

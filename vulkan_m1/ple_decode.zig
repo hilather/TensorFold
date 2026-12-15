@@ -26,16 +26,30 @@ pub inline fn roundBf16(x: f32) u16 {
     return @truncate((bits +% 0x7fff +% ((bits >> 16) & 1)) >> 16);
 }
 
-pub inline fn fp8E4M3(code: u8) f32 {
-    const e: u32 = (code >> 3) & 15;
-    const m: u32 = code & 7;
-    if (e == 15 and m == 7) return @bitCast(@as(u32, 0x7fc0_0000));
-    const sign: u32 = @as(u32, code & 128) << 24;
-    if (e == 0) {
-        const v: f32 = @as(f32, @floatFromInt(m)) * (1.0 / 512.0);
-        return @bitCast(@as(u32, @bitCast(v)) | sign);
+pub const FP8_E4M3_LUT: [256]f32 = blk: {
+    @setEvalBranchQuota(2000);
+    var lut: [256]f32 = undefined;
+    for (0..256) |code_usize| {
+        const code: u8 = @intCast(code_usize);
+        const e: u32 = (code >> 3) & 15;
+        const m: u32 = code & 7;
+        if (e == 15 and m == 7) {
+            lut[code_usize] = @bitCast(@as(u32, 0x7fc0_0000));
+        } else {
+            const sign: u32 = @as(u32, code & 128) << 24;
+            if (e == 0) {
+                const v: f32 = @as(f32, @floatFromInt(m)) * (1.0 / 512.0);
+                lut[code_usize] = @bitCast(@as(u32, @bitCast(v)) | sign);
+            } else {
+                lut[code_usize] = @bitCast(sign | ((e + 120) << 23) | (m << 20));
+            }
+        }
     }
-    return @bitCast(sign | ((e + 120) << 23) | (m << 20));
+    break :blk lut;
+};
+
+pub inline fn fp8E4M3(code: u8) f32 {
+    return FP8_E4M3_LUT[code];
 }
 
 /// Decode one FP8 E4M3 PLE row (`raw.len == out.len`) into BF16 using global `weight_scale`.
