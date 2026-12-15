@@ -3,10 +3,21 @@
 : "${ZIG:?Set ZIG to a Zig 0.17.0 executable}"
 : "${VK_OUT_DIR:?Set VK_OUT_DIR to the directory that receives the built files}"
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-HOST=${NDK_HOST_TAG:-darwin-x86_64}
+if [ -z "${NDK_HOST_TAG:-}" ]; then
+  case "$(uname -s)" in
+    Linux) HOST=linux-x86_64 ;;
+    Darwin) HOST=darwin-x86_64 ;;
+    *) HOST=linux-x86_64 ;;
+  esac
+else
+  HOST=$NDK_HOST_TAG
+fi
 TOOL="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/$HOST"
 SYSROOT="$TOOL/sysroot"
 GLSLC="$ANDROID_NDK_HOME/shader-tools/$HOST/glslc"
+if [ ! -x "$GLSLC" ]; then
+  GLSLC=$(command -v glslc)
+fi
 mkdir -p "$VK_OUT_DIR"
 
 # The Zig sources embed shaders/spv/*.spv, so the compiled shaders stay beside the sources (ignored by Git).

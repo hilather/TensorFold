@@ -2,10 +2,13 @@ const std = @import("std");
 const tok = @import("tokenizer");
 const template = @import("template");
 const engine_mod = @import("vk_engine.zig");
+const think_template = @import("think_template.zig");
+const perf = @import("perf_runtime.zig");
 
 threadlocal var tls_anchor: u8 align(64) = 0;
 var stopped = std.atomic.Value(bool).init(false);
 var cached_engine: ?*engine_mod.VkQwen4Engine = null;
+var live_stats: perf.LiveStats = .{};
 
 const Callback = *const fn (?*anyopaque, [*]const u8, usize) callconv(.c) void;
 
@@ -18,6 +21,7 @@ fn nowNs() u64 {
 const RenderedPrompt = struct {
     s: []u8,
     spans: []template.Span,
+    effort: think_template.ReasoningEffort,
     fn deinit(p: *RenderedPrompt, a: std.mem.Allocator) void {
         a.free(p.s);
         a.free(p.spans);
@@ -28,8 +32,6 @@ fn renderMessages(a: std.mem.Allocator, io: std.Io, dir: []const u8, json: []con
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const temp = arena.allocator();
-    const messages = try std.json.parseFromSlice(std.json.Value, temp, json, .{ .allocate = .alloc_always });
-    if (messages.value != .array) return error.InvalidChatMessages;
     const text = blk: {
         for ([_][]const u8{ "chat_template.jinja", "tokenizer-compat/chat_template.jinja" }) |name| {
             const path = try std.fs.path.join(temp, &.{ dir, name });
@@ -39,16 +41,9 @@ fn renderMessages(a: std.mem.Allocator, io: std.Io, dir: []const u8, json: []con
     };
     const config_path = try std.fs.path.join(temp, &.{ dir, "tokenizer_config.json" });
     const config = try std.Io.Dir.cwd().readFileAlloc(io, config_path, temp, .limited(16 << 20));
-    const specials = try std.json.parseFromSlice(std.json.Value, temp, config, .{ .allocate = .alloc_always });
-    var compiled = try template.compile(temp, text, null);
-    defer compiled.deinit();
-    var context: std.json.ObjectMap = .empty;
-    defer context.deinit(temp);
-    try context.put(temp, "enable_thinking", .{ .bool = false });
-    const result = try template.renderMarked(temp, &compiled, messages.value, .null, .{ .object = context }, specials.value, true, null, null);
-    const own = try a.dupe(u8, result.s);
-    errdefer a.free(own);
-    return .{ .s = own, .spans = try a.dupe(template.Span, result.spans) };
+    const effort = think_template.ReasoningEffort.fromEnv();
+    const rendered = try think_template.renderWithEffort(a, text, config, json, effort);
+    return .{ .s = rendered.s, .spans = rendered.spans, .effort = rendered.effort };
 }
 
 export fn tf_chat_stop() void {
@@ -59,8 +54,18 @@ export fn tf_vk_chat_stop() void {
     stopped.store(true, .release);
 }
 
+export fn tf_vk_chat_set_pace(tps: f32) void {
+    perf.setGlobalPace(tps);
+}
+
+export fn tf_vk_chat_stats(out: ?*perf.TfStats) void {
+    if (out) |dst| {
+        dst.* = live_stats.load();
+    }
+}
+
 export fn tf_chat_generate(model: [*:0]const u8, prompt: [*]const u8, len: usize, callback: Callback, ctx: ?*anyopaque) c_int {
-    return generateEntry(model, prompt[0..len], &.{}, callback, ctx, false);
+    return generateEntry(model, prompt[0..len], &.{}, false, callback, ctx, false);
 }
 
 export fn tf_chat_generate_messages(model: [*:0]const u8, messages: [*]const u8, len: usize, callback: Callback, ctx: ?*anyopaque) c_int {
@@ -82,14 +87,14 @@ fn generateMessagesEntry(model: [*:0]const u8, messages: [*]const u8, len: usize
         return 1;
     };
     defer prompt.deinit(a);
-    return generateEntry(model, prompt.s, prompt.spans, callback, ctx, silent_on_vk_fail);
+    return generateEntry(model, prompt.s, prompt.spans, prompt.effort.enabled(), callback, ctx, silent_on_vk_fail);
 }
 
-fn generateEntry(model: [*:0]const u8, prompt: []const u8, spans: []const template.Span, callback: Callback, ctx: ?*anyopaque, silent_on_vk_fail: bool) c_int {
+fn generateEntry(model: [*:0]const u8, prompt: []const u8, spans: []const template.Span, thinking_enabled: bool, callback: Callback, ctx: ?*anyopaque, silent_on_vk_fail: bool) c_int {
     const tls: *volatile u8 = &tls_anchor;
     tls.* = 1;
     stopped.store(false, .release);
-    run(std.mem.span(model), prompt, spans, callback, ctx) catch |err| {
+    run(std.mem.span(model), prompt, spans, thinking_enabled, callback, ctx) catch |err| {
         const name = @errorName(err);
         std.debug.print("VK_CHAT_ERROR {s}\n", .{name});
         if (cached_engine) |existing| {
@@ -108,7 +113,7 @@ fn generateEntry(model: [*:0]const u8, prompt: []const u8, spans: []const templa
     return 0;
 }
 
-fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, callback: Callback, ctx: ?*anyopaque) !void {
+fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thinking_enabled: bool, callback: Callback, ctx: ?*anyopaque) !void {
     const a = std.heap.c_allocator;
     var threaded = std.Io.Threaded.init(a, .{});
     defer threaded.deinit();
@@ -142,6 +147,8 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
     const want_hmx: bool = engine_mod.envHmxPrefill();
     const want_chunk: u32 = engine_mod.envPrefillChunk();
     const want_cache_mb: ?usize = engine_mod.envCacheMb();
+    const want_mtp_allowed: bool = engine_mod.envMtpAllowed();
+    const want_pin_pct: u32 = engine_mod.envPinPct();
     const t_load0 = nowNs();
     const eng = blk: {
         if (cached_engine) |existing| {
@@ -150,7 +157,9 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
                 existing.ec.exp_bits == want_exp_bits and
                 existing.want_hmx_prefill == want_hmx and
                 existing.want_prefill_chunk == want_chunk and
-                existing.want_cache_mb == want_cache_mb)
+                existing.want_cache_mb == want_cache_mb and
+                existing.want_mtp_allowed == want_mtp_allowed and
+                existing.want_pin_pct == want_pin_pct)
             {
                 break :blk existing;
             }
@@ -162,6 +171,39 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
         break :blk created;
     };
     const t_loaded = nowNs();
+    const hits0 = eng.ec.hits;
+    const misses0 = eng.ec.misses;
+    live_stats.store(.{
+        .pace_tps = perf.getGlobalPace(),
+        .pinned_slots = @intCast(eng.ec.perm_pinned_count),
+        .cache_slots = eng.ec.slots,
+    });
+
+    // Configure DRY repetition sampler from environment (mult=0/unset = off, zero GPU dispatch).
+    const dry_cfg = engine_mod.dry.Config.fromEnv(want_max_ctx);
+    var dry_breakers: [16]u32 = undefined;
+    var n_dry_breakers: usize = 0;
+    if (dry_cfg.enabled()) {
+        const breaker_strs = [_][]const u8{ "\n", ":", "\"", "*", " :", " \"", " *" };
+        for (breaker_strs) |bs| {
+            const b_ids = tokenizer.encode(a, bs) catch continue;
+            defer a.free(b_ids);
+            if (b_ids.len == 1 and n_dry_breakers < dry_breakers.len) {
+                var dup = false;
+                for (dry_breakers[0..n_dry_breakers]) |prev| {
+                    if (prev == b_ids[0]) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    dry_breakers[n_dry_breakers] = b_ids[0];
+                    n_dry_breakers += 1;
+                }
+            }
+        }
+    }
+    eng.setDryConfig(dry_cfg, dry_breakers[0..n_dry_breakers]);
 
     // Multi-turn KV/GDN prefix reuse: if the new prompt extends the exact stepped token history,
     // skip reset() and only prefill the new suffix tokens!
@@ -298,11 +340,12 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
         if (do_sha) sha.update(std.mem.sliceAsBytes(eng.b_logits.asU16()[0..eng.VOCAB]));
     }
     const t_prefilled = nowNs();
+    const prefill_toks: u32 = @intCast(ids.len - prefill_start);
     const prefill_ms = (t_prefilled - t_loaded) / 1_000_000;
-    const prefill_tps: f64 = if (prefill_ms > 0) @as(f64, @floatFromInt(ids.len - prefill_start)) * 1000.0 / @as(f64, @floatFromInt(prefill_ms)) else 0.0;
+    const prefill_tps: f64 = if (prefill_ms > 0) @as(f64, @floatFromInt(prefill_toks)) * 1000.0 / @as(f64, @floatFromInt(prefill_ms)) else 0.0;
     std.debug.print("VK_CHAT_PROFILE load_ms={d} prefill_tokens={d} prefix_reused={d} prefill_ms={d} prefill_tps={d:.2} mtp={d} prefill_chunk={d} chunked_tokens={d} prefill_expert_loads={d}\n", .{
         (t_loaded - t_load0) / 1_000_000,
-        ids.len - prefill_start,
+        prefill_toks,
         prefill_start,
         prefill_ms,
         prefill_tps,
@@ -314,6 +357,9 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
 
     var generated: std.ArrayList(u32) = .empty;
     defer generated.deinit(a);
+    var stream_dec = think_template.StreamDecoder.init(&tokenizer, thinking_enabled);
+    defer stream_dec.deinit(a);
+    var pacer: perf.Pacer = .{};
 
     var t_first: u64 = 0;
     var t_last: u64 = 0;
@@ -322,14 +368,57 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
     const acc0 = eng.mtp_accepted;
     const rej0 = eng.mtp_rejected;
 
+    const publishStats = struct {
+        fn call(
+            gen_count: usize,
+            first_ns: u64,
+            last_ns: u64,
+            pf_toks: u32,
+            pf_ms: u64,
+            acc_delta: u64,
+            rej_delta: u64,
+            hits_delta: u64,
+            misses_delta: u64,
+            tns: []const u64,
+            pinned_n: usize,
+            slots_n: u32,
+        ) void {
+            const dec_ms_u: u32 = if (last_ns > first_ns) @intCast(@min((last_ns - first_ns) / 1_000_000, std.math.maxInt(u32))) else 0;
+            var f256: f32 = 0.0;
+            var l256: f32 = 0.0;
+            if (tns.len >= 256) {
+                const dt_f = @as(f64, @floatFromInt(tns[255] -| tns[0])) / 1e9;
+                if (dt_f > 0) f256 = @floatCast(255.0 / dt_f);
+                const dt_l = @as(f64, @floatFromInt(tns[tns.len - 1] -| tns[tns.len - 256])) / 1e9;
+                if (dt_l > 0) l256 = @floatCast(255.0 / dt_l);
+            }
+            live_stats.store(.{
+                .generated = @intCast(gen_count),
+                .decode_ms = dec_ms_u,
+                .prefill_tokens = pf_toks,
+                .prefill_ms = @intCast(@min(pf_ms, std.math.maxInt(u32))),
+                .mtp_accepted = @intCast(acc_delta),
+                .mtp_drafted = @intCast(acc_delta + rej_delta),
+                .cache_hits = hits_delta,
+                .cache_misses = misses_delta,
+                .first256_tps = f256,
+                .last256_tps = l256,
+                .pace_tps = perf.getGlobalPace(),
+                .pinned_slots = @intCast(pinned_n),
+                .cache_slots = slots_n,
+            });
+        }
+    }.call;
+
+    publishStats(0, 0, 0, prefill_toks, prefill_ms, 0, 0, eng.ec.hits -| hits0, eng.ec.misses -| misses0, tok_ns[0..0], eng.ec.perm_pinned_count, eng.ec.slots);
+
     if (eng.has_mtp) {
         while (generated.items.len < max_tokens) {
             if (stopped.load(.acquire)) break;
             if (isEos(next_tok, eos_im_end, eos_eot)) break;
 
             try generated.append(a, next_tok);
-            const text0 = try tokenizer.decode(a, generated.items, true);
-            defer a.free(text0);
+            const text0 = try stream_dec.decode(a, generated.items);
             callback(ctx, text0.ptr, text0.len);
             t_last = nowNs();
             if (t_first == 0) t_first = t_last;
@@ -337,6 +426,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
                 tok_ns[n_tok_ns] = t_last;
                 n_tok_ns += 1;
             }
+            publishStats(generated.items.len, t_first, t_last, prefill_toks, prefill_ms, eng.mtp_accepted - acc0, eng.mtp_rejected - rej0, eng.ec.hits -| hits0, eng.ec.misses -| misses0, tok_ns[0..n_tok_ns], eng.ec.perm_pinned_count, eng.ec.slots);
             if (generated.items.len >= max_tokens) break;
             if (eng.pos + 2 >= eng.MAX_CTX) break;
 
@@ -352,8 +442,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
             if (pr.accepted) {
                 // draft_tok == pr.id0 (already verified non-EOS and within max_tokens!)
                 try generated.append(a, pr.id0);
-                const text1 = try tokenizer.decode(a, generated.items, true);
-                defer a.free(text1);
+                const text1 = try stream_dec.decode(a, generated.items);
                 callback(ctx, text1.ptr, text1.len);
                 t_last = nowNs();
                 if (n_tok_ns < tok_ns.len) {
@@ -370,6 +459,11 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
                     eng.mtpSaveLastStreams(1);
                     has_draft = false;
                 }
+                if (generated.items.len < max_tokens and !isEos(next_tok, eos_im_end, eos_eot)) {
+                    pacer.paceAfterEmit(2, &stopped, &perf.global_pace_tps_bits, {}, perf.monotonicNowNs, perf.posixSleepNs);
+                }
+                t_last = nowNs();
+                publishStats(generated.items.len, t_first, t_last, prefill_toks, prefill_ms, eng.mtp_accepted - acc0, eng.mtp_rejected - rej0, eng.ec.hits -| hits0, eng.ec.misses -| misses0, tok_ns[0..n_tok_ns], eng.ec.perm_pinned_count, eng.ec.slots);
             } else {
                 next_tok = pr.id0;
                 if (!isEos(next_tok, eos_im_end, eos_eot) and generated.items.len + 1 < max_tokens) {
@@ -379,6 +473,11 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
                     eng.mtpSaveLastStreams(0);
                     has_draft = false;
                 }
+                if (generated.items.len < max_tokens and !isEos(next_tok, eos_im_end, eos_eot)) {
+                    pacer.paceAfterEmit(1, &stopped, &perf.global_pace_tps_bits, {}, perf.monotonicNowNs, perf.posixSleepNs);
+                }
+                t_last = nowNs();
+                publishStats(generated.items.len, t_first, t_last, prefill_toks, prefill_ms, eng.mtp_accepted - acc0, eng.mtp_rejected - rej0, eng.ec.hits -| hits0, eng.ec.misses -| misses0, tok_ns[0..n_tok_ns], eng.ec.perm_pinned_count, eng.ec.slots);
             }
         }
     } else {
@@ -387,8 +486,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
             if (isEos(next_tok, eos_im_end, eos_eot)) break;
 
             try generated.append(a, next_tok);
-            const text = try tokenizer.decode(a, generated.items, true);
-            defer a.free(text);
+            const text = try stream_dec.decode(a, generated.items);
             callback(ctx, text.ptr, text.len);
             t_last = nowNs();
             if (t_first == 0) t_first = t_last;
@@ -396,11 +494,17 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
                 tok_ns[n_tok_ns] = t_last;
                 n_tok_ns += 1;
             }
+            publishStats(generated.items.len, t_first, t_last, prefill_toks, prefill_ms, 0, 0, eng.ec.hits -| hits0, eng.ec.misses -| misses0, tok_ns[0..n_tok_ns], eng.ec.perm_pinned_count, eng.ec.slots);
             if (step_idx + 1 == max_tokens) break;
             if (eng.pos + 1 >= eng.MAX_CTX) break;
+            pacer.paceAfterEmit(1, &stopped, &perf.global_pace_tps_bits, {}, perf.monotonicNowNs, perf.posixSleepNs);
+            if (stopped.load(.acquire)) break;
             next_tok = try eng.step(next_tok, true);
             if (do_sha) sha.update(std.mem.sliceAsBytes(eng.b_logits.asU16()[0..eng.VOCAB]));
         }
+    }
+    if (generated.items.len > 0 or prefill_toks > 0) {
+        eng.saveHeatFile(a);
     }
     var digest: [32]u8 = undefined;
     sha.final(&digest);
@@ -412,6 +516,9 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
     const dec_tps: f64 = if (gen_n > 1 and dec_ms > 0) @as(f64, @floatFromInt(gen_n - 1)) * 1000.0 / @as(f64, @floatFromInt(dec_ms)) else 0.0;
     const t_acc = eng.mtp_accepted - acc0;
     const t_rej = eng.mtp_rejected - rej0;
+    const reply_hits = eng.ec.hits -| hits0;
+    const reply_misses = eng.ec.misses -| misses0;
+    publishStats(gen_n, t_first, t_last, prefill_toks, prefill_ms, t_acc, t_rej, reply_hits, reply_misses, tok_ns[0..n_tok_ns], eng.ec.perm_pinned_count, eng.ec.slots);
     if (n_tok_ns >= 512) {
         const dt_first = @as(f64, @floatFromInt(tok_ns[255] -| tok_ns[0])) / 1e9;
         const dt_last = @as(f64, @floatFromInt(tok_ns[n_tok_ns - 1] -| tok_ns[n_tok_ns - 256])) / 1e9;
@@ -420,6 +527,6 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
         std.debug.print("VK_CHAT_WINDOW first256_tps={d:.2} last256_tps={d:.2} n={d}\n", .{ f256_tps, l256_tps, n_tok_ns });
     }
     std.debug.print("VK_CHAT_DONE generated={d} decode_ms={d} ({d:.2} tok/s) mtp_acc={d}/{d} hits={d} misses={d} logits_sha={x}\n", .{
-        gen_n, dec_ms, dec_tps, t_acc, t_acc + t_rej, eng.ec.hits, eng.ec.misses, digest[0..8],
+        gen_n, dec_ms, dec_tps, t_acc, t_acc + t_rej, reply_hits, reply_misses, digest[0..8],
     });
 }
