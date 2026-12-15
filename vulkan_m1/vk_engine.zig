@@ -7,6 +7,7 @@ const tensor_bytes = @import("tensor_bytes.zig");
 const ngram = @import("hybrid_ngram");
 const ple_decode = @import("ple_decode.zig");
 pub const dry = @import("dry.zig");
+pub const perf_runtime = @import("perf_runtime.zig");
 
 const c = struct {
     pub const VK_PIPE_HC_WB_NORM: u32 = 0;
@@ -607,6 +608,12 @@ const ExpertCache = struct {
     n_bg: usize = 7,
     // Slots the chunked prefill holds for the current layer; eviction skips them. Empty when chunking is off.
     pinned: []bool = &.{},
+    // Permanent pinned slots loaded from expert_heat.bin (Section 5e); separate from per-chunk `pinned`.
+    perm_pinned: []bool = &.{},
+    perm_pinned_count: usize = 0,
+    heat_total: [perf_runtime.HEAT_TOTAL_KEYS]u64 = @splat(0),
+    heat_sig: u64 = 0,
+    heat_sig_valid: bool = false,
     workers: [max_bg_workers]?std.Thread = @splat(null),
 
     fn startWorkers(ec: *ExpertCache, a: std.mem.Allocator, dir: []const u8, r: *reader_mod.Reader) !void {
@@ -1283,6 +1290,7 @@ const ExpertCache = struct {
     fn deinit(ec: *ExpertCache, a: std.mem.Allocator) void {
         ec.stopWorkers(a);
         if (ec.pinned.len > 0) a.free(ec.pinned);
+        if (ec.perm_pinned.len > 0) a.free(ec.perm_pinned);
         a.free(ec.slot_key);
         a.free(ec.lru_prev);
         a.free(ec.lru_next);
@@ -1304,7 +1312,8 @@ const ExpertCache = struct {
     fn evictLru(ec: *ExpertCache, prot: []const i32) i32 {
         var cur = ec.lru_tail;
         while (cur >= 0) {
-            var is_prot = ec.pinned.len > 0 and ec.pinned[@intCast(cur)];
+            const cu: usize = @intCast(cur);
+            var is_prot = (ec.pinned.len > 0 and ec.pinned[cu]) or (ec.perm_pinned.len > 0 and ec.perm_pinned[cu]);
             for (prot) |ps| if (ps == cur) {
                 is_prot = true;
                 break;
@@ -1313,7 +1322,10 @@ const ExpertCache = struct {
                 ec.touchLru(cur);
                 return cur;
             }
-            cur = ec.lru_prev[@intCast(cur)];
+            cur = ec.lru_prev[cu];
+        }
+        for (0..ec.slots) |i| {
+            if (!(ec.perm_pinned.len > 0 and ec.perm_pinned[i])) return @intCast(i);
         }
         return 0;
     }
@@ -1330,33 +1342,7 @@ const ExpertCache = struct {
 
     fn evictVictim(ec: *ExpertCache, prot: []const i32) i32 {
         if (!ec.evict_lfu) return ec.evictLru(prot);
-        var best: i32 = -1;
-        var best_heat: u64 = 0;
-        var best_wait: u64 = 1;
-        const groups: u64 = 41;
-        const here: u64 = ec.heat_here;
-        for (0..ec.slots) |i| {
-            const si: i32 = @intCast(i);
-            if (ec.pinned.len > 0 and ec.pinned[i]) continue;
-            var is_prot = false;
-            for (prot) |ps| if (ps == si) {
-                is_prot = true;
-                break;
-            };
-            if (is_prot) continue;
-            const k = ec.slot_key[i];
-            if (k < 0) return si;
-            const ku: usize = @intCast(k);
-            const h: u64 = ec.heat[ku];
-            const lk: u64 = ku / 256;
-            const wait: u64 = groups + ((lk + groups - here - 1) % groups) + 1;
-            if (best < 0 or h * best_wait < best_heat * wait) {
-                best = si;
-                best_heat = h;
-                best_wait = wait;
-            }
-        }
-        return if (best >= 0) best else 0;
+        return perf_runtime.pickEvictVictimLfu(ec.slots, ec.slot_key, &ec.heat, ec.pinned, ec.perm_pinned, prot, ec.heat_here);
     }
 
     inline fn enqueueExpert(ec: *ExpertCache, layer: usize, eid: u32, pslot: usize, is_stage: bool, n_jobs: *usize) void {
@@ -1426,6 +1412,7 @@ const ExpertCache = struct {
             }
             smap[eid] = @intCast(pslot);
             if (ec.evict_lfu) ec.heat[key] +|= (1 << 16);
+            ec.heat_total[key] +|= 1;
         }
         ec.stage_count = 0;
         try ec.runJobs(r, n_jobs);
@@ -1492,6 +1479,7 @@ const ExpertCache = struct {
             umap[i * 4 + 2] = uniq_s1[i];
             umap[i * 4 + 3] = 0;
             if (ec.evict_lfu) ec.heat[key] +|= (1 << 16);
+            ec.heat_total[key] +|= 1;
         }
         for (0..n_uniq) |i| ec.last_protected_m2[i] = protected[i];
         ec.last_protected_m2_cnt = n_uniq;
@@ -1526,10 +1514,11 @@ const ExpertCache = struct {
         for (eids) |eid| {
             const key: usize = layer * 256 + eid;
             if (ec.evict_lfu) ec.heat[key] +|= @as(u32, counts[eid]) << 16;
+            ec.heat_total[key] +|= counts[eid];
             if (ec.key_to_slot[key] >= 0) continue;
             const pslot = ec.evictVictim(&.{});
             const psu: usize = @intCast(pslot);
-            if (ec.pinned[psu]) return error.ExpertCacheTooSmall;
+            if (ec.pinned[psu] or (ec.perm_pinned.len > 0 and ec.perm_pinned[psu])) return error.ExpertCacheTooSmall;
             if (ec.slot_key[psu] >= 0) {
                 ec.key_to_slot[@intCast(ec.slot_key[psu])] = -1;
             }
@@ -2043,6 +2032,29 @@ pub fn envCacheMb() ?usize {
     return null;
 }
 
+pub fn envMtpAllowed() bool {
+    if (std.c.getenv("TF_VK_MTP")) |ep| {
+        const s = std.mem.span(ep);
+        if (s.len > 0 and s[0] == '0') return false;
+    }
+    return true;
+}
+
+pub fn envPinPct() u32 {
+    if (std.c.getenv("TF_VK_PIN_PCT")) |ep| {
+        if (std.fmt.parseInt(u32, std.mem.span(ep), 10)) |v| return @min(v, 80) else |_| {}
+    }
+    return 0;
+}
+
+pub fn envHeatFile() ?[]const u8 {
+    if (std.c.getenv("TF_VK_HEAT_FILE")) |ep| {
+        const s = std.mem.span(ep);
+        if (s.len > 0) return s;
+    }
+    return null;
+}
+
 fn pickSafeCacheMb(_: std.Io, _: std.mem.Allocator, q4_mode: bool, hmx_prefill: bool) usize {
     if (envCacheMb()) |v| return v;
     const fd = std.c.open("/proc/meminfo", .{ .ACCMODE = .RDONLY });
@@ -2192,6 +2204,8 @@ pub const VkQwen4Engine = struct {
     want_hmx_prefill: bool = false,
     want_prefill_chunk: u32 = 0,
     want_cache_mb: ?usize = null,
+    want_mtp_allowed: bool = true,
+    want_pin_pct: u32 = 0,
     thermal_st: c_int = 0,
     step_count: u64 = 0,
     pos: u32 = 0,
@@ -3014,9 +3028,12 @@ pub const VkQwen4Engine = struct {
             .want_hmx_prefill = req_hmx_prefill,
             .want_prefill_chunk = ck_tok_pre,
             .want_cache_mb = envCacheMb(),
+            .want_mtp_allowed = envMtpAllowed(),
+            .want_pin_pct = envPinPct(),
         };
         eng.ec.pinned = ck_pinned;
         try eng.ec.startWorkers(a, dir, &eng.r);
+        eng.initHeatAndPin(a, dir);
         var rss_mb: usize = 0;
         var swap_mb: usize = 0;
         {
@@ -3231,6 +3248,78 @@ pub const VkQwen4Engine = struct {
         c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_MOE_COMBINE_M2, eng.s_combine_m2, &pc_cb, @sizeOf(PcCombM2), eng.D / 128, 2, 1);
         const pc_wb: PcWbM2 = .{ .hidden = eng.D, .streams = eng.S, .round_hf = 1, .inj_stride = INJ_STRIDE_B / 2 };
         c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_WRITEBACK_M2, eng.s_wb_m2, &pc_wb, @sizeOf(PcWbM2), eng.D / 128, eng.S, 2);
+    }
+
+    pub fn initHeatAndPin(eng: *VkQwen4Engine, a: std.mem.Allocator, dir: []const u8) void {
+        const sig = eng.ec.computeQ2PackSourceSig();
+        eng.ec.heat_sig = sig;
+        eng.ec.heat_sig_valid = true;
+        const heat_path = envHeatFile() orelse blk: {
+            break :blk std.fmt.allocPrint(a, "{s}/expert_heat.bin", .{dir}) catch return;
+        };
+        const owned_path = envHeatFile() == null;
+        defer if (owned_path) a.free(heat_path);
+
+        const path_z = std.fmt.allocPrintSentinel(a, "{s}", .{heat_path}, 0) catch return;
+        defer a.free(path_z);
+
+        const loaded = perf_runtime.loadHeatFile(path_z.ptr, sig, &eng.ec.heat_total);
+        const pin_pct = eng.want_pin_pct;
+        if (!loaded or pin_pct == 0) return;
+
+        // Reserve enough unpinned slots so chunked prefill or top-k demand never starves.
+        const min_free: usize = if (eng.ck != null) 256 else 32;
+        if (eng.ec.slots <= min_free) return;
+        const max_pin = @min((@as(usize, eng.ec.slots) * pin_pct) / 100, @as(usize, eng.ec.slots) - min_free);
+        if (max_pin == 0) return;
+
+        const n_layers: usize = if (eng.ec.has_mtp_sidecar) 41 else 40;
+        const hot = perf_runtime.selectTopHotExperts(a, &eng.ec.heat_total, n_layers, max_pin) catch return;
+        defer a.free(hot);
+        if (hot.len == 0) return;
+
+        const perm = a.alloc(bool, eng.ec.slots) catch return;
+        @memset(perm, false);
+        eng.ec.perm_pinned = perm;
+
+        const per_exp: usize = if (eng.ec.q2_pack_buf_fd >= 0) 1 else 3 * (eng.ec.io_chunks + 1);
+        const max_batch: usize = @max(@as(usize, 1), eng.ec.miss_jobs.len / per_exp);
+        var n_jobs: usize = 0;
+        var in_batch: usize = 0;
+        var pinned_n: usize = 0;
+        for (hot) |entry| {
+            const layer: usize = entry.key / 256;
+            const eid: u32 = entry.key % 256;
+            if (layer >= n_layers or eng.ec.key_to_slot[entry.key] >= 0) continue;
+            const slot: usize = pinned_n;
+            if (slot >= eng.ec.slots - min_free) break;
+            eng.ec.slot_key[slot] = @intCast(entry.key);
+            eng.ec.key_to_slot[entry.key] = @intCast(slot);
+            eng.ec.perm_pinned[slot] = true;
+            eng.ec.enqueueExpert(layer, eid, slot, false, &n_jobs);
+            pinned_n += 1;
+            in_batch += 1;
+            if (in_batch == max_batch) {
+                eng.ec.runJobs(&eng.r, n_jobs) catch break;
+                n_jobs = 0;
+                in_batch = 0;
+            }
+        }
+        if (n_jobs > 0) {
+            eng.ec.runJobs(&eng.r, n_jobs) catch {};
+        }
+        eng.ec.perm_pinned_count = pinned_n;
+        std.debug.print("[vk_pin] pinned {d}/{d} slots ({d}% cap) from {s}\n", .{ pinned_n, eng.ec.slots, pin_pct, heat_path });
+    }
+
+    pub fn saveHeatFile(eng: *VkQwen4Engine, a: std.mem.Allocator) void {
+        if (!eng.ec.heat_sig_valid) return;
+        const heat_path = envHeatFile() orelse blk: {
+            break :blk std.fmt.allocPrint(a, "{s}/expert_heat.bin", .{eng.model_dir}) catch return;
+        };
+        const owned_path = envHeatFile() == null;
+        defer if (owned_path) a.free(heat_path);
+        _ = perf_runtime.saveHeatFileAtomic(a, heat_path, eng.ec.heat_sig, &eng.ec.heat_total);
     }
 
     pub fn setDryConfig(eng: *VkQwen4Engine, dcfg: dry.Config, breakers: []const u32) void {

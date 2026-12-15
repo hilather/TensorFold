@@ -3,10 +3,12 @@ const tok = @import("tokenizer");
 const template = @import("template");
 const engine_mod = @import("vk_engine.zig");
 const think_template = @import("think_template.zig");
+const perf = @import("perf_runtime.zig");
 
 threadlocal var tls_anchor: u8 align(64) = 0;
 var stopped = std.atomic.Value(bool).init(false);
 var cached_engine: ?*engine_mod.VkQwen4Engine = null;
+var live_stats: perf.LiveStats = .{};
 
 const Callback = *const fn (?*anyopaque, [*]const u8, usize) callconv(.c) void;
 
@@ -50,6 +52,16 @@ export fn tf_chat_stop() void {
 
 export fn tf_vk_chat_stop() void {
     stopped.store(true, .release);
+}
+
+export fn tf_vk_chat_set_pace(tps: f32) void {
+    perf.setGlobalPace(tps);
+}
+
+export fn tf_vk_chat_stats(out: ?*perf.TfStats) void {
+    if (out) |dst| {
+        dst.* = live_stats.load();
+    }
 }
 
 export fn tf_chat_generate(model: [*:0]const u8, prompt: [*]const u8, len: usize, callback: Callback, ctx: ?*anyopaque) c_int {
@@ -135,6 +147,8 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
     const want_hmx: bool = engine_mod.envHmxPrefill();
     const want_chunk: u32 = engine_mod.envPrefillChunk();
     const want_cache_mb: ?usize = engine_mod.envCacheMb();
+    const want_mtp_allowed: bool = engine_mod.envMtpAllowed();
+    const want_pin_pct: u32 = engine_mod.envPinPct();
     const t_load0 = nowNs();
     const eng = blk: {
         if (cached_engine) |existing| {
@@ -143,7 +157,9 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
                 existing.ec.exp_bits == want_exp_bits and
                 existing.want_hmx_prefill == want_hmx and
                 existing.want_prefill_chunk == want_chunk and
-                existing.want_cache_mb == want_cache_mb)
+                existing.want_cache_mb == want_cache_mb and
+                existing.want_mtp_allowed == want_mtp_allowed and
+                existing.want_pin_pct == want_pin_pct)
             {
                 break :blk existing;
             }
@@ -155,6 +171,13 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
         break :blk created;
     };
     const t_loaded = nowNs();
+    const hits0 = eng.ec.hits;
+    const misses0 = eng.ec.misses;
+    live_stats.store(.{
+        .pace_tps = perf.getGlobalPace(),
+        .pinned_slots = @intCast(eng.ec.perm_pinned_count),
+        .cache_slots = eng.ec.slots,
+    });
 
     // Configure DRY repetition sampler from environment (mult=0/unset = off, zero GPU dispatch).
     const dry_cfg = engine_mod.dry.Config.fromEnv(want_max_ctx);
@@ -317,11 +340,12 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
         if (do_sha) sha.update(std.mem.sliceAsBytes(eng.b_logits.asU16()[0..eng.VOCAB]));
     }
     const t_prefilled = nowNs();
+    const prefill_toks: u32 = @intCast(ids.len - prefill_start);
     const prefill_ms = (t_prefilled - t_loaded) / 1_000_000;
-    const prefill_tps: f64 = if (prefill_ms > 0) @as(f64, @floatFromInt(ids.len - prefill_start)) * 1000.0 / @as(f64, @floatFromInt(prefill_ms)) else 0.0;
+    const prefill_tps: f64 = if (prefill_ms > 0) @as(f64, @floatFromInt(prefill_toks)) * 1000.0 / @as(f64, @floatFromInt(prefill_ms)) else 0.0;
     std.debug.print("VK_CHAT_PROFILE load_ms={d} prefill_tokens={d} prefix_reused={d} prefill_ms={d} prefill_tps={d:.2} mtp={d} prefill_chunk={d} chunked_tokens={d} prefill_expert_loads={d}\n", .{
         (t_loaded - t_load0) / 1_000_000,
-        ids.len - prefill_start,
+        prefill_toks,
         prefill_start,
         prefill_ms,
         prefill_tps,
@@ -335,6 +359,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
     defer generated.deinit(a);
     var stream_dec = think_template.StreamDecoder.init(&tokenizer, thinking_enabled);
     defer stream_dec.deinit(a);
+    var pacer: perf.Pacer = .{};
 
     var t_first: u64 = 0;
     var t_last: u64 = 0;
@@ -342,6 +367,50 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
     var n_tok_ns: usize = 0;
     const acc0 = eng.mtp_accepted;
     const rej0 = eng.mtp_rejected;
+
+    const publishStats = struct {
+        fn call(
+            gen_count: usize,
+            first_ns: u64,
+            last_ns: u64,
+            pf_toks: u32,
+            pf_ms: u64,
+            acc_delta: u64,
+            rej_delta: u64,
+            hits_delta: u64,
+            misses_delta: u64,
+            tns: []const u64,
+            pinned_n: usize,
+            slots_n: u32,
+        ) void {
+            const dec_ms_u: u32 = if (last_ns > first_ns) @intCast(@min((last_ns - first_ns) / 1_000_000, std.math.maxInt(u32))) else 0;
+            var f256: f32 = 0.0;
+            var l256: f32 = 0.0;
+            if (tns.len >= 256) {
+                const dt_f = @as(f64, @floatFromInt(tns[255] -| tns[0])) / 1e9;
+                if (dt_f > 0) f256 = @floatCast(255.0 / dt_f);
+                const dt_l = @as(f64, @floatFromInt(tns[tns.len - 1] -| tns[tns.len - 256])) / 1e9;
+                if (dt_l > 0) l256 = @floatCast(255.0 / dt_l);
+            }
+            live_stats.store(.{
+                .generated = @intCast(gen_count),
+                .decode_ms = dec_ms_u,
+                .prefill_tokens = pf_toks,
+                .prefill_ms = @intCast(@min(pf_ms, std.math.maxInt(u32))),
+                .mtp_accepted = @intCast(acc_delta),
+                .mtp_drafted = @intCast(acc_delta + rej_delta),
+                .cache_hits = hits_delta,
+                .cache_misses = misses_delta,
+                .first256_tps = f256,
+                .last256_tps = l256,
+                .pace_tps = perf.getGlobalPace(),
+                .pinned_slots = @intCast(pinned_n),
+                .cache_slots = slots_n,
+            });
+        }
+    }.call;
+
+    publishStats(0, 0, 0, prefill_toks, prefill_ms, 0, 0, eng.ec.hits -| hits0, eng.ec.misses -| misses0, tok_ns[0..0], eng.ec.perm_pinned_count, eng.ec.slots);
 
     if (eng.has_mtp) {
         while (generated.items.len < max_tokens) {
@@ -357,6 +426,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
                 tok_ns[n_tok_ns] = t_last;
                 n_tok_ns += 1;
             }
+            publishStats(generated.items.len, t_first, t_last, prefill_toks, prefill_ms, eng.mtp_accepted - acc0, eng.mtp_rejected - rej0, eng.ec.hits -| hits0, eng.ec.misses -| misses0, tok_ns[0..n_tok_ns], eng.ec.perm_pinned_count, eng.ec.slots);
             if (generated.items.len >= max_tokens) break;
             if (eng.pos + 2 >= eng.MAX_CTX) break;
 
@@ -389,6 +459,9 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
                     eng.mtpSaveLastStreams(1);
                     has_draft = false;
                 }
+                pacer.paceAfterEmit(2, &stopped, &perf.global_pace_tps_bits, {}, perf.monotonicNowNs, perf.posixSleepNs);
+                t_last = nowNs();
+                publishStats(generated.items.len, t_first, t_last, prefill_toks, prefill_ms, eng.mtp_accepted - acc0, eng.mtp_rejected - rej0, eng.ec.hits -| hits0, eng.ec.misses -| misses0, tok_ns[0..n_tok_ns], eng.ec.perm_pinned_count, eng.ec.slots);
             } else {
                 next_tok = pr.id0;
                 if (!isEos(next_tok, eos_im_end, eos_eot) and generated.items.len + 1 < max_tokens) {
@@ -398,6 +471,9 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
                     eng.mtpSaveLastStreams(0);
                     has_draft = false;
                 }
+                pacer.paceAfterEmit(1, &stopped, &perf.global_pace_tps_bits, {}, perf.monotonicNowNs, perf.posixSleepNs);
+                t_last = nowNs();
+                publishStats(generated.items.len, t_first, t_last, prefill_toks, prefill_ms, eng.mtp_accepted - acc0, eng.mtp_rejected - rej0, eng.ec.hits -| hits0, eng.ec.misses -| misses0, tok_ns[0..n_tok_ns], eng.ec.perm_pinned_count, eng.ec.slots);
             }
         }
     } else {
@@ -414,12 +490,16 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
                 tok_ns[n_tok_ns] = t_last;
                 n_tok_ns += 1;
             }
+            publishStats(generated.items.len, t_first, t_last, prefill_toks, prefill_ms, 0, 0, eng.ec.hits -| hits0, eng.ec.misses -| misses0, tok_ns[0..n_tok_ns], eng.ec.perm_pinned_count, eng.ec.slots);
             if (step_idx + 1 == max_tokens) break;
             if (eng.pos + 1 >= eng.MAX_CTX) break;
+            pacer.paceAfterEmit(1, &stopped, &perf.global_pace_tps_bits, {}, perf.monotonicNowNs, perf.posixSleepNs);
+            if (stopped.load(.acquire)) break;
             next_tok = try eng.step(next_tok, true);
             if (do_sha) sha.update(std.mem.sliceAsBytes(eng.b_logits.asU16()[0..eng.VOCAB]));
         }
     }
+    eng.saveHeatFile(a);
     var digest: [32]u8 = undefined;
     sha.final(&digest);
     if (std.c.getenv("TF_VK_PRINT_IDS")) |ep| {
@@ -430,6 +510,9 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
     const dec_tps: f64 = if (gen_n > 1 and dec_ms > 0) @as(f64, @floatFromInt(gen_n - 1)) * 1000.0 / @as(f64, @floatFromInt(dec_ms)) else 0.0;
     const t_acc = eng.mtp_accepted - acc0;
     const t_rej = eng.mtp_rejected - rej0;
+    const reply_hits = eng.ec.hits -| hits0;
+    const reply_misses = eng.ec.misses -| misses0;
+    publishStats(gen_n, t_first, t_last, prefill_toks, prefill_ms, t_acc, t_rej, reply_hits, reply_misses, tok_ns[0..n_tok_ns], eng.ec.perm_pinned_count, eng.ec.slots);
     if (n_tok_ns >= 512) {
         const dt_first = @as(f64, @floatFromInt(tok_ns[255] -| tok_ns[0])) / 1e9;
         const dt_last = @as(f64, @floatFromInt(tok_ns[n_tok_ns - 1] -| tok_ns[n_tok_ns - 256])) / 1e9;
@@ -438,6 +521,6 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
         std.debug.print("VK_CHAT_WINDOW first256_tps={d:.2} last256_tps={d:.2} n={d}\n", .{ f256_tps, l256_tps, n_tok_ns });
     }
     std.debug.print("VK_CHAT_DONE generated={d} decode_ms={d} ({d:.2} tok/s) mtp_acc={d}/{d} hits={d} misses={d} logits_sha={x}\n", .{
-        gen_n, dec_ms, dec_tps, t_acc, t_acc + t_rej, eng.ec.hits, eng.ec.misses, digest[0..8],
+        gen_n, dec_ms, dec_tps, t_acc, t_acc + t_rej, reply_hits, reply_misses, digest[0..8],
     });
 }

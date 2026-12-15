@@ -17,3 +17,7 @@ Local fork modifications (2026-12-14, branch fork/heretic-thinking-dry-ple4):
   vulkan_m1/model40_main.zig, zig/src/families/qwen4/weights.zig,
   zig/src/families/qwen4/device_weights.zig, tools/requant_ngram_nvfp4.py).
 - Added Linux host detection and glslc fallback in vulkan_m1/toolchain.sh.
+- Added performance & heat runtime controls: mid-run token pacer (tf_vk_chat_set_pace),
+  live per-reply stats export (tf_vk_chat_stats), persistent expert heat tracking and
+  permanent cache slot pinning (vulkan_m1/perf_runtime.zig, vulkan_m1/vk_engine.zig,
+  vulkan_m1/vk_android_chat.zig).
