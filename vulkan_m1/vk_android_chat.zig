@@ -2,6 +2,7 @@ const std = @import("std");
 const tok = @import("tokenizer");
 const template = @import("template");
 const engine_mod = @import("vk_engine.zig");
+const think_template = @import("think_template.zig");
 
 threadlocal var tls_anchor: u8 align(64) = 0;
 var stopped = std.atomic.Value(bool).init(false);
@@ -18,6 +19,7 @@ fn nowNs() u64 {
 const RenderedPrompt = struct {
     s: []u8,
     spans: []template.Span,
+    effort: think_template.ReasoningEffort,
     fn deinit(p: *RenderedPrompt, a: std.mem.Allocator) void {
         a.free(p.s);
         a.free(p.spans);
@@ -28,8 +30,6 @@ fn renderMessages(a: std.mem.Allocator, io: std.Io, dir: []const u8, json: []con
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const temp = arena.allocator();
-    const messages = try std.json.parseFromSlice(std.json.Value, temp, json, .{ .allocate = .alloc_always });
-    if (messages.value != .array) return error.InvalidChatMessages;
     const text = blk: {
         for ([_][]const u8{ "chat_template.jinja", "tokenizer-compat/chat_template.jinja" }) |name| {
             const path = try std.fs.path.join(temp, &.{ dir, name });
@@ -39,16 +39,9 @@ fn renderMessages(a: std.mem.Allocator, io: std.Io, dir: []const u8, json: []con
     };
     const config_path = try std.fs.path.join(temp, &.{ dir, "tokenizer_config.json" });
     const config = try std.Io.Dir.cwd().readFileAlloc(io, config_path, temp, .limited(16 << 20));
-    const specials = try std.json.parseFromSlice(std.json.Value, temp, config, .{ .allocate = .alloc_always });
-    var compiled = try template.compile(temp, text, null);
-    defer compiled.deinit();
-    var context: std.json.ObjectMap = .empty;
-    defer context.deinit(temp);
-    try context.put(temp, "enable_thinking", .{ .bool = false });
-    const result = try template.renderMarked(temp, &compiled, messages.value, .null, .{ .object = context }, specials.value, true, null, null);
-    const own = try a.dupe(u8, result.s);
-    errdefer a.free(own);
-    return .{ .s = own, .spans = try a.dupe(template.Span, result.spans) };
+    const effort = think_template.ReasoningEffort.fromEnv();
+    const rendered = try think_template.renderWithEffort(a, text, config, json, effort);
+    return .{ .s = rendered.s, .spans = rendered.spans, .effort = rendered.effort };
 }
 
 export fn tf_chat_stop() void {
@@ -60,7 +53,7 @@ export fn tf_vk_chat_stop() void {
 }
 
 export fn tf_chat_generate(model: [*:0]const u8, prompt: [*]const u8, len: usize, callback: Callback, ctx: ?*anyopaque) c_int {
-    return generateEntry(model, prompt[0..len], &.{}, callback, ctx, false);
+    return generateEntry(model, prompt[0..len], &.{}, false, callback, ctx, false);
 }
 
 export fn tf_chat_generate_messages(model: [*:0]const u8, messages: [*]const u8, len: usize, callback: Callback, ctx: ?*anyopaque) c_int {
@@ -82,14 +75,14 @@ fn generateMessagesEntry(model: [*:0]const u8, messages: [*]const u8, len: usize
         return 1;
     };
     defer prompt.deinit(a);
-    return generateEntry(model, prompt.s, prompt.spans, callback, ctx, silent_on_vk_fail);
+    return generateEntry(model, prompt.s, prompt.spans, prompt.effort.enabled(), callback, ctx, silent_on_vk_fail);
 }
 
-fn generateEntry(model: [*:0]const u8, prompt: []const u8, spans: []const template.Span, callback: Callback, ctx: ?*anyopaque, silent_on_vk_fail: bool) c_int {
+fn generateEntry(model: [*:0]const u8, prompt: []const u8, spans: []const template.Span, thinking_enabled: bool, callback: Callback, ctx: ?*anyopaque, silent_on_vk_fail: bool) c_int {
     const tls: *volatile u8 = &tls_anchor;
     tls.* = 1;
     stopped.store(false, .release);
-    run(std.mem.span(model), prompt, spans, callback, ctx) catch |err| {
+    run(std.mem.span(model), prompt, spans, thinking_enabled, callback, ctx) catch |err| {
         const name = @errorName(err);
         std.debug.print("VK_CHAT_ERROR {s}\n", .{name});
         if (cached_engine) |existing| {
@@ -108,7 +101,7 @@ fn generateEntry(model: [*:0]const u8, prompt: []const u8, spans: []const templa
     return 0;
 }
 
-fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, callback: Callback, ctx: ?*anyopaque) !void {
+fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thinking_enabled: bool, callback: Callback, ctx: ?*anyopaque) !void {
     const a = std.heap.c_allocator;
     var threaded = std.Io.Threaded.init(a, .{});
     defer threaded.deinit();
@@ -162,6 +155,32 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
         break :blk created;
     };
     const t_loaded = nowNs();
+
+    // Configure DRY repetition sampler from environment (mult=0/unset = off, zero GPU dispatch).
+    const dry_cfg = engine_mod.dry.Config.fromEnv(want_max_ctx);
+    var dry_breakers: [16]u32 = undefined;
+    var n_dry_breakers: usize = 0;
+    if (dry_cfg.enabled()) {
+        const breaker_strs = [_][]const u8{ "\n", ":", "\"", "*", " :", " \"", " *" };
+        for (breaker_strs) |bs| {
+            const b_ids = tokenizer.encode(a, bs) catch continue;
+            defer a.free(b_ids);
+            if (b_ids.len == 1 and n_dry_breakers < dry_breakers.len) {
+                var dup = false;
+                for (dry_breakers[0..n_dry_breakers]) |prev| {
+                    if (prev == b_ids[0]) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    dry_breakers[n_dry_breakers] = b_ids[0];
+                    n_dry_breakers += 1;
+                }
+            }
+        }
+    }
+    eng.setDryConfig(dry_cfg, dry_breakers[0..n_dry_breakers]);
 
     // Multi-turn KV/GDN prefix reuse: if the new prompt extends the exact stepped token history,
     // skip reset() and only prefill the new suffix tokens!
@@ -328,7 +347,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
             if (isEos(next_tok, eos_im_end, eos_eot)) break;
 
             try generated.append(a, next_tok);
-            const text0 = try tokenizer.decode(a, generated.items, true);
+            const text0 = try think_template.decodePreservingThink(a, &tokenizer, generated.items, thinking_enabled);
             defer a.free(text0);
             callback(ctx, text0.ptr, text0.len);
             t_last = nowNs();
@@ -352,7 +371,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
             if (pr.accepted) {
                 // draft_tok == pr.id0 (already verified non-EOS and within max_tokens!)
                 try generated.append(a, pr.id0);
-                const text1 = try tokenizer.decode(a, generated.items, true);
+                const text1 = try think_template.decodePreservingThink(a, &tokenizer, generated.items, thinking_enabled);
                 defer a.free(text1);
                 callback(ctx, text1.ptr, text1.len);
                 t_last = nowNs();
@@ -387,7 +406,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
             if (isEos(next_tok, eos_im_end, eos_eot)) break;
 
             try generated.append(a, next_tok);
-            const text = try tokenizer.decode(a, generated.items, true);
+            const text = try think_template.decodePreservingThink(a, &tokenizer, generated.items, thinking_enabled);
             defer a.free(text);
             callback(ctx, text.ptr, text.len);
             t_last = nowNs();

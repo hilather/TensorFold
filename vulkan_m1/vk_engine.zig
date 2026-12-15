@@ -5,6 +5,8 @@ const cfg = qwen4.config;
 const reader_mod = qwen4.reader;
 const tensor_bytes = @import("tensor_bytes.zig");
 const ngram = @import("hybrid_ngram");
+const ple_decode = @import("ple_decode.zig");
+pub const dry = @import("dry.zig");
 
 const c = struct {
     pub const VK_PIPE_HC_WB_NORM: u32 = 0;
@@ -64,6 +66,7 @@ const c = struct {
     pub const VK_PIPE_GDN_FRONT_MB: u32 = 54;
     pub const VK_PIPE_GDN_RECUR_MB: u32 = 55;
     pub const VK_PIPE_SHARED_GUA_Q4_MB: u32 = 56;
+    pub const VK_PIPE_DRY_PENALTY: u32 = 57;
 
     pub const TfVkSpv = extern struct {
         words: [*]const u32,
@@ -158,6 +161,7 @@ const spv_route_topk_mb align(4) = @embedFile("shaders/spv/route_topk_mb.spv").*
 const spv_gdn_front_mb align(4) = @embedFile("shaders/spv/gdn_front_mb.spv").*;
 const spv_gdn_recur_mb align(4) = @embedFile("shaders/spv/gdn_recur_mb.spv").*;
 const spv_shared_gua_q4_mb align(4) = @embedFile("shaders/spv/shared_gate_up_act_q4_mb.spv").*;
+const spv_dry_penalty align(4) = @embedFile("shaders/spv/dry_penalty.spv").*;
 
 fn spv(bytes: anytype, bindings: u32, pc_bytes: u32) c.TfVkSpv {
     return .{ .words = @ptrCast(@alignCast(bytes)), .byte_len = bytes.len, .binding_count = bindings, .pc_bytes = pc_bytes };
@@ -344,26 +348,8 @@ fn loadF32Vec(vk: *anyopaque, r: *reader_mod.Reader, name: []const u8, elems: us
     return b;
 }
 
-fn lookupPleRow(r: *reader_mod.Reader, stem: []const u8, row_in: usize, out: []u16, weight_scale: f32) !void {
-    var name_buf: [200]u8 = undefined;
-    var id = row_in;
-    const first_name = try std.fmt.bufPrint(&name_buf, "{s}.shard_0.weight", .{stem});
-    const first = r.header.get(first_name) orelse return error.MissingTensor;
-    var shard = id / first.shape[0];
-    id -= shard * first.shape[0];
-    var wn = try std.fmt.bufPrint(&name_buf, "{s}.shard_{d}.weight", .{ stem, shard });
-    var t = r.header.get(wn) orelse return error.TokenOutOfRange;
-    while (id >= t.shape[0]) {
-        id -= t.shape[0];
-        shard += 1;
-        wn = try std.fmt.bufPrint(&name_buf, "{s}.shard_{d}.weight", .{ stem, shard });
-        t = r.header.get(wn) orelse return error.TokenOutOfRange;
-    }
-    var tmp: [512]u8 = undefined;
-    const raw = try tensor_bytes.slice(r, wn, id * out.len, out.len, tmp[0..out.len]);
-    for (out, 0..) |*dst, i| {
-        dst.* = roundBf16(fp8E4M3(raw[i]) * weight_scale);
-    }
+fn lookupPleRow(r: *reader_mod.Reader, stem: []const u8, row_in: usize, out: []u16, info: ple_decode.PleInfo) !void {
+    return ple_decode.lookupPleRow(r, stem, row_in, out, info);
 }
 
 const ProjLoc = struct {
@@ -1845,6 +1831,7 @@ const PcRouteTopk = extern struct { experts: u32, topk: u32 };
 const PcMoe = extern struct { slots: u32, n: u32, k: u32, repeat: u32, w_stride: u32, s_stride: u32, w_off: u32, s_off: u32, half_slots: u32 };
 const PcMoeGus = extern struct { slots: u32, n: u32, k: u32, w_stride: u32, s_stride: u32, up_w_off: u32, up_s_off: u32, half_slots: u32 };
 const PcArgmax = extern struct { vocab: u32 };
+const PcDry = extern struct { count: u32, vocab: u32 };
 const PcShGua = extern struct { n: u32, k: u32 };
 const PcComb = extern struct { hidden: u32, topk: u32 };
 const PcWb = extern struct { hidden: u32, streams: u32, round_hf: u32 };
@@ -2107,7 +2094,7 @@ pub const VkQwen4Engine = struct {
     r: reader_mod.Reader,
     ec: ExpertCache,
     ple_policy: ngram.Policy,
-    ple_weight_scale: f32,
+    ple_info: ple_decode.PleInfo,
     ple_tail_toks: [2]u32,
     layers: [40]LayerSets,
 
@@ -2159,6 +2146,7 @@ pub const VkQwen4Engine = struct {
     b_ple_tail: VkBuf,
     b_logits: VkBuf,
     b_am_out: VkBuf,
+    b_dry: VkBuf,
     b_pf_logs: VkBuf,
     b_pf_picks: VkBuf,
 
@@ -2177,6 +2165,12 @@ pub const VkQwen4Engine = struct {
     s_lm_head: i32,
     s_argmax_p1: i32,
     s_argmax_p2: i32,
+    s_dry_p0: i32 = -1,
+    s_dry_p1: i32 = -1,
+
+    dry_cfg: dry.Config = .{},
+    dry_breakers: [16]u32 = @splat(0),
+    dry_n_breakers: usize = 0,
 
     s_route_topk_t1: i32 = -1,
     s_moe_gus_t1: i32 = -1,
@@ -2263,6 +2257,7 @@ pub const VkQwen4Engine = struct {
             spv(&spv_gdn_front_mb, 4, 28),
             spv(&spv_gdn_recur_mb, 7, 36),
             spv(&spv_shared_gua_q4_mb, 8, 12),
+            spv(&spv_dry_penalty, 2, 8),
         };
         const vk = c.tf_vk_l0_open(&pipes, pipes.len) orelse return error.VkOpenFailed;
         errdefer c.tf_vk_l0_close(vk);
@@ -2399,6 +2394,8 @@ pub const VkQwen4Engine = struct {
         const b_ple_tail = try VkBuf.alloc(vk, m2_mult * (mc.ple_conv - 1) * mc.ngram * W * 2);
         @memset(b_ple_tail.asU16(), 0);
         const b_logits = try VkBuf.alloc(vk, m2_mult * VOCAB * 2);
+        // 2 slots * 64 entries * 8 bytes = 1024 bytes (slot 1 at 512-byte offset, satisfies <=256B alignment)
+        const b_dry = try VkBuf.alloc(vk, 2 * dry.MAX_CANDIDATES * @sizeOf(dry.Candidate));
 
         const ec = try ExpertCache.init(a, vk, cache_mb, MI, D, exp_bits);
         const load_scratch = try a.alloc(u8, 34 * 1024 * 1024);
@@ -2406,9 +2403,8 @@ pub const VkQwen4Engine = struct {
 
         var ple_policy = try ngram.Policy.init(a, mc.ngram, mc.ngram_heads, mc.vocab, mc.ple_eos, mc.ngram_vocab, mc.seed, 0);
         errdefer ple_policy.deinit();
-        var ple_scale_buf: [4]u8 = undefined;
-        const ple_scale_raw = try tensor_bytes.slice(&r, "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale", 0, 4, &ple_scale_buf);
-        const ple_weight_scale: f32 = @bitCast(std.mem.readInt(u32, ple_scale_raw[0..4], .little));
+        const ple_heads = (mc.ngram - 1) * mc.ngram_heads;
+        const ple_info = try ple_decode.detectFormatAndScale(&r, "model.language_model.layers.1.ple.ple_embedding.ngram_embedding", mc.ple_dim / ple_heads);
 
         var layers: [40]LayerSets = undefined;
         var nb: [200]u8 = undefined;
@@ -2599,6 +2595,11 @@ pub const VkQwen4Engine = struct {
         var s_final_up_t1: i32 = -1;
         var s_argmax_p1_t1: i32 = -1;
         var s_argmax_p2_t1: i32 = -1;
+        var s_dry_p1: i32 = -1;
+        const dry_slot_bytes: u64 = dry.MAX_CANDIDATES * @sizeOf(dry.Candidate);
+        const o_dry0 = [_]u64{ 0, 0 };
+        const r_dry0 = [_]u64{ VOCAB * 2, dry_slot_bytes };
+        const s_dry_p0 = c.tf_vk_l0_make_set_ranged(vk, c.VK_PIPE_DRY_PENALTY, &[_]i32{ b_logits.id, b_dry.id }, &o_dry0, &r_dry0, 2);
         var s_route_topk_t1: i32 = -1;
         var s_pf_topk_t1: i32 = -1;
         var s_moe_gus_t1: i32 = -1;
@@ -2624,6 +2625,9 @@ pub const VkQwen4Engine = struct {
             const o_a2 = [_]u64{ 256 * 4, 256 * 4, 256 * 4, 256 };
             const r_a2 = [_]u64{ 256 * 4, 256 * 4, 256 * 4, 256 };
             s_argmax_p2_t1 = c.tf_vk_l0_make_set_ranged(vk, c.VK_PIPE_ARGMAX_P2, &[_]i32{ b_am_pv.id, b_am_pi.id, b_am_pnf.id, b_am_out.id }, &o_a2, &r_a2, 4);
+            const o_dry1 = [_]u64{ VOCAB * 2, dry_slot_bytes };
+            const r_dry1 = [_]u64{ VOCAB * 2, dry_slot_bytes };
+            s_dry_p1 = c.tf_vk_l0_make_set_ranged(vk, c.VK_PIPE_DRY_PENALTY, &[_]i32{ b_logits.id, b_dry.id }, &o_dry1, &r_dry1, 2);
             const o_rt = [_]u64{ RLOG_STRIDE_B, PICKS_STRIDE_B, PICKS_STRIDE_B };
             const r_rt = [_]u64{ RLOG_STRIDE_B, PICKS_STRIDE_B, PICKS_STRIDE_B };
             s_route_topk_t1 = c.tf_vk_l0_make_set_ranged(vk, c.VK_PIPE_ROUTE_TOPK, &[_]i32{ b_rlog.id, b_picks.id, b_wts.id }, &o_rt, &r_rt, 3);
@@ -2926,7 +2930,7 @@ pub const VkQwen4Engine = struct {
             .r = r,
             .ec = ec,
             .ple_policy = ple_policy,
-            .ple_weight_scale = ple_weight_scale,
+            .ple_info = ple_info,
             .ple_tail_toks = .{ @intCast(mc.ple_eos), @intCast(mc.ple_eos) },
             .layers = layers,
             .D = D,
@@ -2971,6 +2975,7 @@ pub const VkQwen4Engine = struct {
             .b_ple_tail = b_ple_tail,
             .b_logits = b_logits,
             .b_am_out = b_am_out,
+            .b_dry = b_dry,
             .b_pf_logs = b_pf_logs,
             .b_pf_picks = b_pf_picks,
             .s_route_topk = c.tf_vk_l0_make_set(vk, c.VK_PIPE_ROUTE_TOPK, &[_]i32{ b_rlog.id, b_picks.id, b_wts.id }, 3),
@@ -2988,6 +2993,8 @@ pub const VkQwen4Engine = struct {
             .s_lm_head = c.tf_vk_l0_make_set(vk, if (want_mtp) p_lm_m2 else p_lm, &[_]i32{ b_mixed.id, w_lm.w.id, w_lm.s.id, w_lm.b.id, b_logits.id }, 5),
             .s_argmax_p1 = c.tf_vk_l0_make_set(vk, c.VK_PIPE_ARGMAX_P1, &[_]i32{ b_logits.id, b_am_pv.id, b_am_pi.id, b_am_pnf.id }, 4),
             .s_argmax_p2 = c.tf_vk_l0_make_set(vk, c.VK_PIPE_ARGMAX_P2, &[_]i32{ b_am_pv.id, b_am_pi.id, b_am_pnf.id, b_am_out.id }, 4),
+            .s_dry_p0 = s_dry_p0,
+            .s_dry_p1 = s_dry_p1,
             .s_route_topk_t1 = s_route_topk_t1,
             .s_moe_gus_t1 = s_moe_gus_t1,
             .s_moe_down_t1 = s_moe_down_t1,
@@ -3224,6 +3231,45 @@ pub const VkQwen4Engine = struct {
         c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_WRITEBACK_M2, eng.s_wb_m2, &pc_wb, @sizeOf(PcWbM2), eng.D / 128, eng.S, 2);
     }
 
+    pub fn setDryConfig(eng: *VkQwen4Engine, dcfg: dry.Config, breakers: []const u32) void {
+        eng.dry_cfg = dcfg;
+        const n = @min(breakers.len, eng.dry_breakers.len);
+        if (n > 0) @memcpy(eng.dry_breakers[0..n], breakers[0..n]);
+        eng.dry_n_breakers = n;
+    }
+
+    fn prepareDrySlot(eng: *VkQwen4Engine, slot: usize, extra: []const u32) u32 {
+        if (!eng.dry_cfg.enabled()) return 0;
+        const base_len: usize = @min(@as(usize, eng.pos), eng.stepped_ids.len);
+        const need_total = base_len + extra.len;
+        const win_cap = @min(@as(usize, eng.dry_cfg.penalty_last_n), dry.MAX_WINDOW);
+        if (win_cap == 0 or need_total < eng.dry_cfg.allowed_length + 1) return 0;
+
+        var hist_buf: [dry.MAX_WINDOW]u32 = undefined;
+        const take_total = @min(need_total, win_cap);
+        const start_total = need_total - take_total;
+        var out_i: usize = 0;
+        if (start_total < base_len) {
+            const copy_base = base_len - start_total;
+            @memcpy(hist_buf[0..copy_base], eng.stepped_ids[start_total..base_len]);
+            out_i = copy_base;
+        }
+        const extra_start = if (start_total > base_len) start_total - base_len else 0;
+        if (extra_start < extra.len) {
+            const copy_extra = extra.len - extra_start;
+            @memcpy(hist_buf[out_i .. out_i + copy_extra], extra[extra_start..]);
+            out_i += copy_extra;
+        }
+
+        var cands: [dry.MAX_CANDIDATES]dry.Candidate = undefined;
+        const list = dry.computeCandidates(hist_buf[0..out_i], eng.dry_breakers[0..eng.dry_n_breakers], eng.dry_cfg, &cands);
+        if (list.len == 0) return 0;
+        const slot_bytes = dry.MAX_CANDIDATES * @sizeOf(dry.Candidate);
+        const dst_bytes = eng.b_dry.ptr[slot * slot_bytes ..][0 .. list.len * @sizeOf(dry.Candidate)];
+        @memcpy(dst_bytes, std.mem.sliceAsBytes(list));
+        return @intCast(list.len);
+    }
+
     pub fn step(eng: *VkQwen4Engine, tok: u32, want_logits: bool) !u32 {
         if (eng.has_mtp) {
             const res = try eng.stepPair(tok, tok, false, want_logits);
@@ -3235,6 +3281,7 @@ pub const VkQwen4Engine = struct {
         }
         eng.step_count += 1;
         const step_spec = (eng.spec_topk > 0 and eng.thermal_st == 0);
+        const dry_n0: u32 = if (want_logits) eng.prepareDrySlot(0, &.{tok}) else 0;
         var emb_row: [4096]u8 = undefined;
         const raw_emb = try tensor_bytes.slice(&eng.r, "model.language_model.embed_tokens.weight", @as(usize, tok) * eng.D * 2, eng.D * 2, emb_row[0 .. eng.D * 2]);
         for (0..eng.S) |s_idx| {
@@ -3246,7 +3293,7 @@ pub const VkQwen4Engine = struct {
             const head_w = eng.mc.ple_dim / ple_ids.len;
             const ple_dst = eng.b_ple_emb.asU16();
             for (ple_ids, 0..) |pid, j| {
-                try lookupPleRow(&eng.r, "model.language_model.layers.1.ple.ple_embedding.ngram_embedding", pid, ple_dst[j * head_w ..][0..head_w], eng.ple_weight_scale);
+                try lookupPleRow(&eng.r, "model.language_model.layers.1.ple.ple_embedding.ngram_embedding", pid, ple_dst[j * head_w ..][0..head_w], eng.ple_info);
             }
         }
 
@@ -3303,6 +3350,10 @@ pub const VkQwen4Engine = struct {
                 c.tf_vk_l0_dispatch(eng.vk, eng.p_hc_up, eng.s_final_up, &pc_fu, @sizeOf(PcUpMix), (eng.D + 3) / 4, 1, 1);
                 const pc_lm: PcQ8 = .{ .n = eng.VOCAB, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S };
                 c.tf_vk_l0_dispatch(eng.vk, eng.p_lm, eng.s_lm_head, &pc_lm, @sizeOf(PcQ8), (eng.VOCAB + 15) / 16, 1, 1);
+                if (dry_n0 > 0) {
+                    const pc_dry: PcDry = .{ .count = dry_n0, .vocab = eng.VOCAB };
+                    c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_DRY_PENALTY, eng.s_dry_p0, &pc_dry, @sizeOf(PcDry), (dry_n0 + 63) / 64, 1, 1);
+                }
                 const pc_am: PcArgmax = .{ .vocab = eng.VOCAB };
                 c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_ARGMAX_P1, eng.s_argmax_p1, &pc_am, @sizeOf(PcArgmax), 256, 1, 1);
                 c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_ARGMAX_P2, eng.s_argmax_p2, &pc_am, 0, 1, 1, 1);
@@ -3430,6 +3481,8 @@ pub const VkQwen4Engine = struct {
 
     pub fn stepPair(eng: *VkQwen4Engine, tok0: u32, tok1: u32, force_accept: ?bool, want_logits: bool) !struct { id0: u32, id1: u32, accepted: bool } {
         if (eng.pos + 1 >= eng.MAX_CTX) return error.ContextOverflow;
+        const dry_n0: u32 = if (want_logits) eng.prepareDrySlot(0, &.{tok0}) else 0;
+        const dry_n1: u32 = if (want_logits) eng.prepareDrySlot(1, &.{ tok0, tok1 }) else 0;
         var emb0: [4096]u8 = undefined;
         var emb1: [4096]u8 = undefined;
         const raw0 = try tensor_bytes.slice(&eng.r, "model.language_model.embed_tokens.weight", @as(usize, tok0) * eng.D * 2, eng.D * 2, emb0[0 .. eng.D * 2]);
@@ -3449,10 +3502,10 @@ pub const VkQwen4Engine = struct {
             const ple_dst0 = eng.b_ple_emb.asU16()[0..eng.mc.ple_dim];
             const ple_dst1 = eng.b_ple_emb.asU16()[eng.mc.ple_dim .. 2 * eng.mc.ple_dim];
             for (ple_ids0, 0..) |pid, j| {
-                try lookupPleRow(&eng.r, "model.language_model.layers.1.ple.ple_embedding.ngram_embedding", pid, ple_dst0[j * head_w ..][0..head_w], eng.ple_weight_scale);
+                try lookupPleRow(&eng.r, "model.language_model.layers.1.ple.ple_embedding.ngram_embedding", pid, ple_dst0[j * head_w ..][0..head_w], eng.ple_info);
             }
             for (ple_ids1, 0..) |pid, j| {
-                try lookupPleRow(&eng.r, "model.language_model.layers.1.ple.ple_embedding.ngram_embedding", pid, ple_dst1[j * head_w ..][0..head_w], eng.ple_weight_scale);
+                try lookupPleRow(&eng.r, "model.language_model.layers.1.ple.ple_embedding.ngram_embedding", pid, ple_dst1[j * head_w ..][0..head_w], eng.ple_info);
             }
         }
 
@@ -3495,6 +3548,17 @@ pub const VkQwen4Engine = struct {
                 }
                 const pc_lm: PcQ8M2 = .{ .n = eng.VOCAB, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.VOCAB };
                 c.tf_vk_l0_dispatch(eng.vk, eng.p_lm_m2, eng.s_lm_head, &pc_lm, @sizeOf(PcQ8M2), (eng.VOCAB + 15) / 16, 1, 1);
+                if (dry_n0 > 0 or dry_n1 > 0) {
+                    if (dry_n0 > 0) {
+                        const pc_d0: PcDry = .{ .count = dry_n0, .vocab = eng.VOCAB };
+                        c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_DRY_PENALTY, eng.s_dry_p0, &pc_d0, @sizeOf(PcDry), (dry_n0 + 63) / 64, 1, 1);
+                    }
+                    if (dry_n1 > 0 and eng.s_dry_p1 >= 0) {
+                        const pc_d1: PcDry = .{ .count = dry_n1, .vocab = eng.VOCAB };
+                        c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_DRY_PENALTY, eng.s_dry_p1, &pc_d1, @sizeOf(PcDry), (dry_n1 + 63) / 64, 1, 1);
+                    }
+                    c.tf_vk_l0_barrier(eng.vk);
+                }
                 const pc_am: PcArgmax = .{ .vocab = eng.VOCAB };
                 c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_ARGMAX_P1, eng.s_argmax_p1, &pc_am, @sizeOf(PcArgmax), 256, 1, 1);
                 c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_ARGMAX_P1, eng.s_argmax_p1_t1, &pc_am, @sizeOf(PcArgmax), 256, 1, 1);
@@ -3594,7 +3658,17 @@ pub const VkQwen4Engine = struct {
             }
             break :blk if (want_ple_odirect) 16 else 1;
         };
-        const ShardLoc = struct { fd: std.c.fd_t = -1, dir_fd: std.c.fd_t = -1, use_odirect: bool = false, base: u64 = 0, rows: usize = 0 };
+        const ShardLoc = struct {
+            fd: std.c.fd_t = -1,
+            dir_fd: std.c.fd_t = -1,
+            use_odirect: bool = false,
+            base: u64 = 0,
+            rows: usize = 0,
+            s_fd: std.c.fd_t = -1,
+            s_dir_fd: std.c.fd_t = -1,
+            s_use_odirect: bool = false,
+            s_base: u64 = 0,
+        };
         var emb_loc: ShardLoc = .{};
         var ple_locs: [max_ple_shards]ShardLoc = @splat(.{});
         var n_ple_shards: usize = 0;
@@ -3614,6 +3688,7 @@ pub const VkQwen4Engine = struct {
             if (emb_loc.fd < 0) can_fast_pread = false;
             if (can_fast_pread and eng.mc.ple[1]) {
                 var nb_ple: [200]u8 = undefined;
+                var nb_sc: [200]u8 = undefined;
                 for (0..max_ple_shards) |si| {
                     const wn = std.fmt.bufPrint(&nb_ple, "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{d}.weight", .{si}) catch break;
                     const t_hdr = eng.r.header.get(wn) orelse break;
@@ -3634,7 +3709,29 @@ pub const VkQwen4Engine = struct {
                         can_fast_pread = false;
                         break;
                     }
-                    ple_locs[si] = .{ .fd = found_fd, .dir_fd = found_dfd, .use_odirect = found_od, .base = found_base, .rows = t_hdr.shape[0] };
+                    var loc: ShardLoc = .{ .fd = found_fd, .dir_fd = found_dfd, .use_odirect = found_od, .base = found_base, .rows = t_hdr.shape[0] };
+                    if (eng.ple_info.format == .nvfp4) {
+                        const sn = std.fmt.bufPrint(&nb_sc, "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{d}.weight_scale", .{si}) catch {
+                            can_fast_pread = false;
+                            break;
+                        };
+                        var s_found = false;
+                        for (files, 0..) |*f, fi| {
+                            if (f.names.get(sn)) |ew| {
+                                loc.s_fd = f.file.handle;
+                                loc.s_use_odirect = want_ple_odirect and fi < eng.ec.n_shards and eng.ec.use_odirect[fi];
+                                loc.s_dir_fd = if (loc.s_use_odirect) eng.ec.dir_fds[fi] else f.file.handle;
+                                loc.s_base = f.data + ew.begin;
+                                s_found = true;
+                                break;
+                            }
+                        }
+                        if (!s_found) {
+                            can_fast_pread = false;
+                            break;
+                        }
+                    }
+                    ple_locs[si] = loc;
                     n_ple_shards += 1;
                 }
                 if (n_ple_shards == 0) can_fast_pread = false;
@@ -3718,7 +3815,7 @@ pub const VkQwen4Engine = struct {
 
                 var ple_lut: [256]u16 = undefined;
                 for (0..256) |b| {
-                    ple_lut[b] = roundBf16(fp8E4M3(@intCast(b)) * eng.ple_weight_scale);
+                    ple_lut[b] = roundBf16(fp8E4M3(@intCast(b)) * eng.ple_info.scale);
                 }
                 const head_w = ple_dim / 16;
                 const rows0 = ple_locs[0].rows;
@@ -3728,6 +3825,7 @@ pub const VkQwen4Engine = struct {
                     uniq_off: []const u16,
                     ple_locs: []const ShardLoc,
                     ple_lut: *const [256]u16,
+                    ple_info: ple_decode.PleInfo,
                     b_ple_ptr: [*]u8,
                     ple_bytes: usize,
                     ple_dim: usize,
@@ -3745,6 +3843,9 @@ pub const VkQwen4Engine = struct {
                         var page_off: u64 = std.math.maxInt(u64);
                         var page_valid: usize = 0;
                         var tmp_raw: [512]u8 = undefined;
+                        var tmp_sc: [64]u8 = undefined;
+                        const row_bytes: usize = if (self.ple_info.format == .nvfp4) self.head_w / 2 else self.head_w;
+                        const sc_bytes: usize = self.head_w / 16;
                         for (lo..hi) |ui| {
                             const r0: usize = self.uniq_off[ui];
                             const r1: usize = self.uniq_off[ui + 1];
@@ -3760,16 +3861,16 @@ pub const VkQwen4Engine = struct {
                                 return;
                             }
                             const sloc = self.ple_locs[shard];
-                            const byte_off: u64 = sloc.base + @as(u64, row) * self.head_w;
+                            const byte_off: u64 = sloc.base + @as(u64, row) * row_bytes;
                             const pg_off: u64 = byte_off & ~@as(u64, 4095);
                             const in_pg: usize = @intCast(byte_off - pg_off);
-                            const need_len: usize = if (in_pg + self.head_w <= 4096) 4096 else 8192;
+                            const need_len: usize = if (in_pg + row_bytes <= 4096) 4096 else 8192;
                             const rfd = if (sloc.use_odirect) sloc.dir_fd else sloc.fd;
                             var raw_slice: []const u8 = undefined;
                             if (rfd == page_fd and pg_off == page_off and need_len <= page_valid) {
-                                raw_slice = page_buf[in_pg..][0..self.head_w];
+                                raw_slice = page_buf[in_pg..][0..row_bytes];
                             } else if (rfd == page_fd and page_valid == 8192 and pg_off == page_off + 4096 and need_len == 4096) {
-                                raw_slice = page_buf[4096 + in_pg ..][0..self.head_w];
+                                raw_slice = page_buf[4096 + in_pg ..][0..row_bytes];
                             } else {
                                 const tio0: u64 = if (self.do_prof) nowNs() else 0;
                                 if (preadAll(rfd, page_buf[0..need_len], pg_off)) {
@@ -3777,18 +3878,29 @@ pub const VkQwen4Engine = struct {
                                     page_fd = rfd;
                                     page_off = pg_off;
                                     page_valid = need_len;
-                                    raw_slice = page_buf[in_pg..][0..self.head_w];
+                                    raw_slice = page_buf[in_pg..][0..row_bytes];
                                 } else {
-                                    if (!preadAll(sloc.fd, tmp_raw[0..self.head_w], byte_off)) {
+                                    if (!preadAll(sloc.fd, tmp_raw[0..row_bytes], byte_off)) {
                                         self.err_flag.store(2, .release);
                                         return;
                                     }
                                     if (self.do_prof) _ = self.io_ns.fetchAdd(nowNs() - tio0, .monotonic);
-                                    raw_slice = tmp_raw[0..self.head_w];
+                                    raw_slice = tmp_raw[0..row_bytes];
                                 }
                             }
-                            for (0..self.head_w) |k| {
-                                conv_row[k] = self.ple_lut[raw_slice[k]];
+                            if (self.ple_info.format == .nvfp4) {
+                                const sc_off: u64 = sloc.s_base + @as(u64, row) * sc_bytes;
+                                const tio1: u64 = if (self.do_prof) nowNs() else 0;
+                                if (!preadAll(sloc.s_fd, tmp_sc[0..sc_bytes], sc_off)) {
+                                    self.err_flag.store(2, .release);
+                                    return;
+                                }
+                                if (self.do_prof) _ = self.io_ns.fetchAdd(nowNs() - tio1, .monotonic);
+                                ple_decode.decodeNvfp4Row(raw_slice, tmp_sc[0..sc_bytes], self.ple_info.scale, conv_row[0..self.head_w]);
+                            } else {
+                                for (0..self.head_w) |k| {
+                                    conv_row[k] = self.ple_lut[raw_slice[k]];
+                                }
                             }
                             for (self.ple_reqs[r0..r1]) |pr| {
                                 const ti: usize = pr.ti;
@@ -3807,6 +3919,7 @@ pub const VkQwen4Engine = struct {
                     .uniq_off = uniq_off[0 .. n_uniq + 1],
                     .ple_locs = ple_locs[0..n_ple_shards],
                     .ple_lut = &ple_lut,
+                    .ple_info = eng.ple_info,
                     .b_ple_ptr = ck.b_ple.ptr,
                     .ple_bytes = ck.ple_bytes,
                     .ple_dim = ple_dim,
@@ -3862,7 +3975,7 @@ pub const VkQwen4Engine = struct {
                         const pbytes: []align(2) u8 = @alignCast(ck.b_ple.ptr[u * ck.ple_bytes + j * ple_dim * 2 ..][0 .. ple_dim * 2]);
                         const pd = std.mem.bytesAsSlice(u16, pbytes);
                         for (ple_ids, 0..) |pid, jj| {
-                            try lookupPleRow(&eng.r, "model.language_model.layers.1.ple.ple_embedding.ngram_embedding", pid, pd[jj * head_w ..][0..head_w], eng.ple_weight_scale);
+                            try lookupPleRow(&eng.r, "model.language_model.layers.1.ple.ple_embedding.ngram_embedding", pid, pd[jj * head_w ..][0..head_w], eng.ple_info);
                         }
                     }
                 }

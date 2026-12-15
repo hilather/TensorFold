@@ -6,6 +6,7 @@ const cfg = qwen4.config;
 const reader_mod = qwen4.reader;
 const tensor_bytes = @import("tensor_bytes.zig");
 const ngram = @import("hybrid_ngram");
+const ple_decode = @import("ple_decode.zig");
 
 const c = struct {
     pub const VK_PIPE_HC_WB_NORM: u32 = 0;
@@ -1496,26 +1497,8 @@ fn reportRss(io: std.Io, a: std.mem.Allocator) void {
     }
 }
 
-fn lookupPleRow(r: *reader_mod.Reader, stem: []const u8, row_in: usize, out: []u16, weight_scale: f32) !void {
-    var name_buf: [200]u8 = undefined;
-    var id = row_in;
-    const first_name = try std.fmt.bufPrint(&name_buf, "{s}.shard_0.weight", .{stem});
-    const first = r.header.get(first_name) orelse return error.MissingTensor;
-    var shard = id / first.shape[0];
-    id -= shard * first.shape[0];
-    var wn = try std.fmt.bufPrint(&name_buf, "{s}.shard_{d}.weight", .{ stem, shard });
-    var t = r.header.get(wn) orelse return error.TokenOutOfRange;
-    while (id >= t.shape[0]) {
-        id -= t.shape[0];
-        shard += 1;
-        wn = try std.fmt.bufPrint(&name_buf, "{s}.shard_{d}.weight", .{ stem, shard });
-        t = r.header.get(wn) orelse return error.TokenOutOfRange;
-    }
-    var tmp: [512]u8 = undefined;
-    const raw = try tensor_bytes.slice(r, wn, id * out.len, out.len, tmp[0..out.len]);
-    for (out, 0..) |*dst, i| {
-        dst.* = roundBf16(fp8E4M3(raw[i]) * weight_scale);
-    }
+fn lookupPleRow(r: *reader_mod.Reader, stem: []const u8, row_in: usize, out: []u16, info: ple_decode.PleInfo) !void {
+    return ple_decode.lookupPleRow(r, stem, row_in, out, info);
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -1724,12 +1707,11 @@ pub fn main(init: std.process.Init) !void {
     const load_scratch = try a.alloc(u8, 34 * 1024 * 1024);
     defer a.free(load_scratch);
 
-    // PLE policy + weight scale (layer 1).
+    // PLE policy + format/scale (layer 1).
     var ple_policy = try ngram.Policy.init(a, mc.ngram, mc.ngram_heads, mc.vocab, mc.ple_eos, mc.ngram_vocab, mc.seed, 0);
     defer ple_policy.deinit();
-    var ple_scale_buf: [4]u8 = undefined;
-    const ple_scale_raw = try tensor_bytes.slice(&r, "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale", 0, 4, &ple_scale_buf);
-    const ple_weight_scale: f32 = @bitCast(std.mem.readInt(u32, ple_scale_raw[0..4], .little));
+    const ple_heads = (mc.ngram - 1) * mc.ngram_heads;
+    const ple_info = try ple_decode.detectFormatAndScale(&r, "model.language_model.layers.1.ple.ple_embedding.ngram_embedding", mc.ple_dim / ple_heads);
     var ple_tail_toks: [2]u32 = .{ @intCast(mc.ple_eos), @intCast(mc.ple_eos) };
 
     // Load all 40 layers into mapped GPU slabs + pre-bind descriptor sets.
@@ -2820,10 +2802,10 @@ pub fn main(init: std.process.Init) !void {
                 const ple_dst0 = b_ple_emb.asU16()[0..mc.ple_dim];
                 const ple_dst1 = b_ple_emb.asU16()[mc.ple_dim .. 2 * mc.ple_dim];
                 for (ple_ids, 0..) |pid, j| {
-                    try lookupPleRow(&r, "model.language_model.layers.1.ple.ple_embedding.ngram_embedding", pid, ple_dst0[j * head_w ..][0..head_w], ple_weight_scale);
+                    try lookupPleRow(&r, "model.language_model.layers.1.ple.ple_embedding.ngram_embedding", pid, ple_dst0[j * head_w ..][0..head_w], ple_info);
                 }
                 for (ple_ids1, 0..) |pid, j| {
-                    try lookupPleRow(&r, "model.language_model.layers.1.ple.ple_embedding.ngram_embedding", pid, ple_dst1[j * head_w ..][0..head_w], ple_weight_scale);
+                    try lookupPleRow(&r, "model.language_model.layers.1.ple.ple_embedding.ngram_embedding", pid, ple_dst1[j * head_w ..][0..head_w], ple_info);
                 }
                 m2_io_ns += nowNs() - tio_p;
             }
@@ -3069,7 +3051,7 @@ pub fn main(init: std.process.Init) !void {
             const head_w = mc.ple_dim / ple_ids.len;
             const ple_dst = b_ple_emb.asU16();
             for (ple_ids, 0..) |pid, j| {
-                try lookupPleRow(&r, "model.language_model.layers.1.ple.ple_embedding.ngram_embedding", pid, ple_dst[j * head_w ..][0..head_w], ple_weight_scale);
+                try lookupPleRow(&r, "model.language_model.layers.1.ple.ple_embedding.ngram_embedding", pid, ple_dst[j * head_w ..][0..head_w], ple_info);
             }
             step_io_ns += nowNs() - tio_ple;
         }

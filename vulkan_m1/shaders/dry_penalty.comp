@@ -1,0 +1,31 @@
+#version 450
+#include "common.glsl"
+
+// Sparse DRY repetition penalty: subtracts per-token penalties from BF16 logits in place
+// before ARGMAX_P1. Uses 16-bit storage directly so adjacent token IDs never race.
+// Dispatch: ((count + 63) / 64, 1, 1) with 64 threads/group.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct DryEntry {
+    uint token_id;
+    float penalty;
+};
+
+layout(set = 0, binding = 0) buffer LBuf { uint16_t L[]; };
+layout(set = 0, binding = 1) readonly buffer PBuf { DryEntry P[]; };
+
+layout(push_constant) uniform PC {
+    uint count;
+    uint vocab;
+} pc;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.count) return;
+    uint tid = P[idx].token_id;
+    if (tid >= pc.vocab) return;
+    float v = bf(L[tid]) - P[idx].penalty;
+    // Keep strictly finite so argmax_p1's nonfinite detector never fires on large DRY penalties.
+    v = clamp(v, -3.3e38, 3.3e38);
+    L[tid] = to_bf16(v);
+}

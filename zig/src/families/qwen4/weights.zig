@@ -18,8 +18,8 @@ pub const Namespace = enum {
     }
 };
 pub const Shape = struct { rank: u8, dims: [3]usize = @splat(1) };
-pub const Role = enum { matrix, norm, conv, scalar_vector, embedding, integer_vector, fp8_table, bf16_table, table_scale, expert_stack };
-pub const PackedPle = enum { scaled_fp8, bf16, exl3 };
+pub const Role = enum { matrix, norm, conv, scalar_vector, embedding, integer_vector, fp8_table, bf16_table, nvfp4_table, table_scale, expert_stack };
+pub const PackedPle = enum { scaled_fp8, bf16, nvfp4, exl3 };
 pub const SharedExpert = enum { safetensors, tfp6 };
 pub const RoutedFormat = @import("safetensors_moe.zig").Format;
 pub const Want = struct {
@@ -220,10 +220,21 @@ fn Walker(comptime Sink: type) type {
             try w.raw(pre, "ple_embedding.ngram_heads_offsets", .integer_vector, &.{heads});
             if (c.experts > 0) {
                 const shard_rows = try packedShardRows(rows, c.ngram_parts, w.p);
+                const width = c.ple_dim / heads;
+                if (w.packed_ple == .nvfp4) {
+                    if (width % 16 != 0) return w.p.reject("NVFP4 n-gram row width");
+                    for (0..c.ngram_parts) |i| {
+                        var tail: [96]u8 = undefined;
+                        try w.raw(pre, try std.fmt.bufPrint(&tail, "ple_embedding.ngram_embedding.shard_{d}.weight", .{i}), .nvfp4_table, &.{ shard_rows, width / 2 });
+                        try w.raw(pre, try std.fmt.bufPrint(&tail, "ple_embedding.ngram_embedding.shard_{d}.weight_scale", .{i}), .fp8_table, &.{ shard_rows, width / 16 });
+                    }
+                    try w.raw(pre, "ple_embedding.ngram_embedding.weight_scale_2", .table_scale, &.{1});
+                    return;
+                }
                 const storage: Role = if (w.packed_ple == .bf16) .bf16_table else .fp8_table;
                 for (0..c.ngram_parts) |i| {
                     var tail: [96]u8 = undefined;
-                    try w.raw(pre, try std.fmt.bufPrint(&tail, "ple_embedding.ngram_embedding.shard_{d}.weight", .{i}), storage, &.{ shard_rows, c.ple_dim / heads });
+                    try w.raw(pre, try std.fmt.bufPrint(&tail, "ple_embedding.ngram_embedding.shard_{d}.weight", .{i}), storage, &.{ shard_rows, width });
                 }
                 if (w.packed_ple == .scaled_fp8) try w.raw(pre, "ple_embedding.ngram_embedding.weight_scale", .table_scale, &.{1});
                 return;
@@ -270,8 +281,14 @@ pub fn headers(name: []const u8, w: Want, map: st.Header, p: *cfg.Problem) !void
         if (w.role == .expert_stack) return if (same(e, .bf16, w.shape.dims[0..w.shape.rank])) {} else p.reject(name);
         if (w.role == .table_scale) {
             if (!same(e, .bf16, &.{1}) and !same(e, .f32, &.{}) and !same(e, .f32, &.{1})) return p.reject(name);
-        } else if (w.role == .fp8_table or w.role == .bf16_table) {
-            if (!same(e, if (w.role == .fp8_table) .f8_e4m3 else .bf16, w.shape.dims[0..w.shape.rank])) {
+        } else if (w.role == .fp8_table or w.role == .bf16_table or w.role == .nvfp4_table) {
+            const want_dt: st.DType = switch (w.role) {
+                .fp8_table => .f8_e4m3,
+                .bf16_table => .bf16,
+                .nvfp4_table => .u8,
+                else => unreachable,
+            };
+            if (!same(e, want_dt, w.shape.dims[0..w.shape.rank])) {
                 return @import("moe_quant.zig").fileError(p, name, error.Qwen4MoeTableShardShape);
             }
         } else if (w.role == .integer_vector) {
@@ -353,6 +370,7 @@ fn packedPleOf(c: *const cfg.Config, ns: Namespace, map: st.Header, p: *cfg.Prob
             break :blk switch (e.dtype) {
                 .bf16 => .bf16,
                 .f8_e4m3 => .scaled_fp8,
+                .u8 => .nvfp4,
                 else => return p.reject(name),
             };
         };
@@ -396,8 +414,11 @@ const HeaderSink = struct {
         if (w.role == .table_scale) {
             const index = s.map.getIndex(name) orelse return s.p.reject(name);
             const stored = s.map.keys()[index];
-            if (std.mem.endsWith(u8, stored, ".weight_scale"))
+            if (std.mem.endsWith(u8, stored, ".weight_scale")) {
                 try s.recordProjection(stored[0 .. stored.len - ".weight_scale".len]);
+            } else if (std.mem.endsWith(u8, stored, ".weight_scale_2")) {
+                try s.recordProjection(stored[0 .. stored.len - ".weight_scale_2".len]);
+            }
             return s.mark(name);
         }
         if (w.role != .matrix and w.role != .embedding) return s.mark(name);
