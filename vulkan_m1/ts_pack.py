@@ -85,6 +85,8 @@ class Gguf:
             t, off = struct.unpack("<IQ", f.read(12))
             self.tensors[name] = (tuple(dims), t, off)
         align = int(self.kv.get("general.alignment", 32))
+        if align <= 0 or align & (align - 1):
+            raise SystemExit(f"REFUSE: general.alignment {align} is not a positive power of two")
         meta_end = f.tell()
         self.data_off = (meta_end + align - 1) // align * align
         f.seek(0)
@@ -257,6 +259,8 @@ def plan(g):
                         raise SystemExit(f"REFUSE: {name} has an odd gate_up row count")
                     if d_model is None:
                         d_model, d_ff = dm, two_ff // 2
+                        if d_model % 256 or d_ff % 256:
+                            raise SystemExit(f"REFUSE: dims {d_model}x{d_ff} are not multiples of 256 (the engine needs that)")
                     if (dm, two_ff) != (d_model, 2 * d_ff):
                         raise SystemExit(f"REFUSE: {name} dims {tdims}")
                     rows, width = 2 * d_ff, d_model

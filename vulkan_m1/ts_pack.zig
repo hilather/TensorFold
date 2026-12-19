@@ -82,14 +82,26 @@ pub fn parseHeader(b: []const u8, file_bytes: u64) Error!Header {
     if (h.n_layers == 0 or h.n_experts == 0 or h.d_model == 0 or h.d_ff == 0) return error.BadHeader;
     if (h.d_model % gears.QK != 0 or h.d_ff % gears.QK != 0) return error.BadHeader;
     if (h.alignment == 0 or h.alignment % 4096 != 0) return error.BadHeader;
-    if (h.index_off < header_bytes or h.index_bytes != entries * index_entry_bytes) return error.BadHeader;
-    if (h.data_off % h.alignment != 0 or h.data_off < h.index_off + h.index_bytes) return error.BadHeader;
-    if (h.file_bytes != file_bytes or h.data_off > h.file_bytes) return error.BadHeader;
-    if (h.rot_in_off != 0 and (h.rot_in_off < h.index_off + h.index_bytes or h.rot_in_off + h.rot_in_dim > h.data_off))
+    if (h.file_bytes != file_bytes) return error.BadHeader;
+    // Every range check below is written so it cannot overflow: end = off + len is never formed unchecked.
+    const want_index = std.math.mul(u64, entries, index_entry_bytes) catch return error.BadHeader;
+    if (h.index_off < header_bytes or h.index_bytes != want_index) return error.BadHeader;
+    if (!inRange(h.index_off, h.index_bytes, h.file_bytes)) return error.BadHeader;
+    const index_end = h.index_off + h.index_bytes;
+    if (h.data_off % h.alignment != 0 or h.data_off < index_end or h.data_off > h.file_bytes) return error.BadHeader;
+    // Signs: offset 0 means "none", and then the dimension must be 0 too; a dimension needs a real range.
+    if ((h.rot_in_off == 0) != (h.rot_in_dim == 0)) return error.BadHeader;
+    if ((h.rot_mid_off == 0) != (h.rot_mid_dim == 0)) return error.BadHeader;
+    if (h.rot_in_off != 0 and (h.rot_in_off < index_end or !inRange(h.rot_in_off, h.rot_in_dim, h.data_off)))
         return error.BadHeader;
-    if (h.rot_mid_off != 0 and (h.rot_mid_off < h.index_off + h.index_bytes or h.rot_mid_off + h.rot_mid_dim > h.data_off))
+    if (h.rot_mid_off != 0 and (h.rot_mid_off < index_end or !inRange(h.rot_mid_off, h.rot_mid_dim, h.data_off)))
         return error.BadHeader;
     return h;
+}
+
+/// True when [off, off + len) lies inside [0, limit), without forming off + len.
+fn inRange(off: u64, len: u64, limit: u64) bool {
+    return off <= limit and len <= limit - off;
 }
 
 /// Parse and check index entry `i` (layer-major: i = layer * n_experts + expert).
@@ -106,9 +118,11 @@ pub fn parseEntry(h: *const Header, index: []const u8, i: usize) Error!Entry {
         .down_gear = dn_g,
     };
     for (index[at + 18 .. at + 24]) |z| if (z != 0) return error.BadIndex;
-    if (e.gate_up_bytes != gu_g.rowBytes(h.d_model) * 2 * h.d_ff) return error.BadIndex;
-    if (e.down_bytes != dn_g.rowBytes(h.d_ff) * h.d_model) return error.BadIndex;
-    if (e.off % h.alignment != 0 or e.off < h.data_off or e.off + e.recordBytes() > h.file_bytes) return error.BadIndex;
+    const want_gu = std.math.mul(u64, @as(u64, gu_g.rowBytes(h.d_model)), 2 * @as(u64, h.d_ff)) catch return error.BadIndex;
+    const want_dn = std.math.mul(u64, @as(u64, dn_g.rowBytes(h.d_ff)), h.d_model) catch return error.BadIndex;
+    if (e.gate_up_bytes != want_gu or e.down_bytes != want_dn) return error.BadIndex;
+    if (e.off % h.alignment != 0 or e.off < h.data_off or !inRange(e.off, e.recordBytes(), h.file_bytes))
+        return error.BadIndex;
     return e;
 }
 
@@ -180,6 +194,52 @@ test "index entries are checked against the dims" {
     idx[17] = @intFromEnum(gears.Gear.ptq2_0);
     std.mem.writeInt(u64, idx[0..8], 8192 + 4, .little); // unaligned record
     try std.testing.expectError(error.BadIndex, parseEntry(&h, &idx, 0));
+}
+
+test "wrapping offsets and sizes are refused" {
+    const big: u64 = std.math.maxInt(u64);
+    var b: [header_bytes]u8 = undefined;
+    // index range that wraps past 2^64
+    synthHeader(&b, 1 << 20);
+    std.mem.writeInt(u64, b[32..40], big - 15, .little);
+    try std.testing.expectError(error.BadHeader, parseHeader(&b, 1 << 20));
+    // entries * 24 that wraps: 2^32-1 layers and experts
+    synthHeader(&b, 1 << 20);
+    std.mem.writeInt(u32, b[12..16], 0xffff_ffff, .little);
+    std.mem.writeInt(u32, b[16..20], 0xffff_ffff, .little);
+    const wrapped = (@as(u64, 0xffff_ffff) * 0xffff_ffff) *% index_entry_bytes;
+    std.mem.writeInt(u64, b[40..48], wrapped, .little);
+    std.mem.writeInt(u64, b[32..40], 8192 -% wrapped, .little);
+    try std.testing.expectError(error.BadHeader, parseHeader(&b, 1 << 20));
+    // sign range that wraps
+    synthHeader(&b, 1 << 20);
+    std.mem.writeInt(u32, b[164..168], 768, .little);
+    std.mem.writeInt(u64, b[172..180], big - 511, .little);
+    try std.testing.expectError(error.BadHeader, parseHeader(&b, 1 << 20));
+    // a sign dimension with offset 0, and an offset with dimension 0
+    synthHeader(&b, 1 << 20);
+    std.mem.writeInt(u32, b[168..172], 512, .little);
+    try std.testing.expectError(error.BadHeader, parseHeader(&b, 1 << 20));
+    synthHeader(&b, 1 << 20);
+    std.mem.writeInt(u64, b[180..188], 4096 + 8 * index_entry_bytes, .little);
+    try std.testing.expectError(error.BadHeader, parseHeader(&b, 1 << 20));
+    // a record whose end wraps
+    synthHeader(&b, 1 << 22);
+    const h = try parseHeader(&b, 1 << 22);
+    var idx: [8 * index_entry_bytes]u8 = @splat(0);
+    const gu: u32 = @intCast(gears.Gear.tq1_0.rowBytes(512) * 2 * 256);
+    const dn: u32 = @intCast(gears.Gear.tq1_0.rowBytes(256) * 512);
+    const rec: u64 = @as(u64, gu) + dn;
+    std.mem.writeInt(u64, idx[0..8], (0 -% rec) & ~@as(u64, 4095), .little);
+    std.mem.writeInt(u32, idx[8..12], gu, .little);
+    std.mem.writeInt(u32, idx[12..16], dn, .little);
+    try std.testing.expectError(error.BadIndex, parseEntry(&h, &idx, 0));
+    // gate_up size whose product overflows u64 (lm16, dims near 2^32)
+    var h2 = h;
+    h2.d_model = 4294967040;
+    h2.d_ff = 4294967040;
+    idx[16] = @intFromEnum(gears.Gear.lm16);
+    try std.testing.expectError(error.BadIndex, parseEntry(&h2, &idx, 0));
 }
 
 // The pack ts_pack.py --self-test writes (TS_PACK_SYNTH=<dir>): every record must decode to exactly the floats
