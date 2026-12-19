@@ -474,7 +474,8 @@ int tf_vk_l0_submit_static_wait(void *opaque, uint32_t slot) {
         .pCommandBuffers = &c->static_cmds[slot],
     };
     if (vkQueueSubmit(c->queue, 1, &si, c->fence) != VK_SUCCESS) return -1;
-    if (vkWaitForFences(c->device, 1, &c->fence, VK_TRUE, 10000000000ull) != VK_SUCCESS) return -1;
+    VkResult wr = vkWaitForFences(c->device, 1, &c->fence, VK_TRUE, 10000000000ull);
+    if (wr != VK_SUCCESS) { fprintf(stderr, "VK_L0 vkWaitForFences=%d\n", (int) wr); return -1; }
     return 0;
 }
 
@@ -519,21 +520,24 @@ int tf_vk_l0_submit_async(void *opaque) {
     };
     vkCmdPipelineBarrier(c->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
                          0, 1, &mb, 0, NULL, 0, NULL);
-    if (vkEndCommandBuffer(c->cmd) != VK_SUCCESS) return -1;
+    VkResult er = vkEndCommandBuffer(c->cmd);
+    if (er != VK_SUCCESS) { fprintf(stderr, "VK_L0 vkEndCommandBuffer=%d\n", (int) er); return -1; }
     if (vkResetFences(c->device, 1, &c->fence) != VK_SUCCESS) return -1;
     VkSubmitInfo si = {
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
         .commandBufferCount = 1,
         .pCommandBuffers = &c->cmd,
     };
-    if (vkQueueSubmit(c->queue, 1, &si, c->fence) != VK_SUCCESS) return -1;
+    VkResult sr = vkQueueSubmit(c->queue, 1, &si, c->fence);
+    if (sr != VK_SUCCESS) { fprintf(stderr, "VK_L0 vkQueueSubmit=%d\n", (int) sr); return -1; }
     return 0;
 }
 
 int tf_vk_l0_wait(void *opaque) {
     VkCtx *c = (VkCtx *)opaque;
     if (!c) return -1;
-    if (vkWaitForFences(c->device, 1, &c->fence, VK_TRUE, 10000000000ull) != VK_SUCCESS) return -1;
+    VkResult wr = vkWaitForFences(c->device, 1, &c->fence, VK_TRUE, 10000000000ull);
+    if (wr != VK_SUCCESS) { fprintf(stderr, "VK_L0 vkWaitForFences=%d\n", (int) wr); return -1; }
     return 0;
 }
 

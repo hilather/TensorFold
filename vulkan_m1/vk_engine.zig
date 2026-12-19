@@ -1912,6 +1912,9 @@ fn traceRoute(pos: u32, layer: usize, logits: []const u8) void {
 }
 const PICKS_STRIDE_B: usize = 256;
 
+/// Units (token pairs) per GPU submit in chunked prefill's per-unit MoE stage. TF_VK_CK_SUBMIT_UNITS overrides.
+var ck_submit_units: usize = 64;
+
 /// TF_VK_PREFILL_CHUNK=N: prefill N prompt tokens per layer pass (layer-major), so each layer's routed
 /// experts are read once per chunk instead of once per token pair. 0 or unset = off (token-major path).
 pub fn envPrefillChunk() u32 {
@@ -3470,7 +3473,10 @@ pub const VkQwen4Engine = struct {
 
         if (c.tf_vk_l0_begin(eng.vk) != 0) return error.VkBeginFailed;
         eng.recordFront(eng.layers[0], step_spec);
-        if (c.tf_vk_l0_submit_wait(eng.vk) != 0) return error.VkSubmitFailed;
+        if (c.tf_vk_l0_submit_wait(eng.vk) != 0) {
+                std.debug.print("VK_SUBMIT_FAIL at line {d}\n", .{@src().line});
+                return error.VkSubmitFailed;
+            }
 
         for (0..eng.mc.layers) |L| {
             const ls = eng.layers[L];
@@ -3531,11 +3537,17 @@ pub const VkQwen4Engine = struct {
                 c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_ARGMAX_P2, eng.s_argmax_p2, &pc_am, 0, 1, 1, 1);
             }
 
-            if (c.tf_vk_l0_submit_async(eng.vk) != 0) return error.VkSubmitFailed;
+            if (c.tf_vk_l0_submit_async(eng.vk) != 0) {
+                std.debug.print("VK_SUBMIT_FAIL at line {d}\n", .{@src().line});
+                return error.VkSubmitFailed;
+            }
             if (do_spec and spec_n > 0) {
                 eng.ec.prefetchStaging(&eng.r, L + 1, spec_ids[0..spec_n], eng.spec_max);
             }
-            if (c.tf_vk_l0_wait(eng.vk) != 0) return error.VkSubmitFailed;
+            if (c.tf_vk_l0_wait(eng.vk) != 0) {
+                std.debug.print("VK_SUBMIT_FAIL at line {d}\n", .{@src().line});
+                return error.VkSubmitFailed;
+            }
         }
         if (eng.pos < eng.stepped_ids.len) {
             eng.stepped_ids[eng.pos] = tok;
@@ -3686,7 +3698,10 @@ pub const VkQwen4Engine = struct {
         const st_t0: u64 = if (st_on) nowNs() else 0;
         if (c.tf_vk_l0_begin(eng.vk) != 0) return error.VkBeginFailed;
         eng.recordFrontM2(eng.layers[0]);
-        if (c.tf_vk_l0_submit_wait(eng.vk) != 0) return error.VkSubmitFailed;
+        if (c.tf_vk_l0_submit_wait(eng.vk) != 0) {
+                std.debug.print("VK_SUBMIT_FAIL at line {d}\n", .{@src().line});
+                return error.VkSubmitFailed;
+            }
         if (st_on) {
             step_timing.front_ns += nowNs() - st_t0;
             step_timing.submits += 1;
@@ -3751,13 +3766,22 @@ pub const VkQwen4Engine = struct {
             const st_s0: u64 = if (st_on) nowNs() else 0;
             if (st_on) step_timing.record_ns += st_s0 - st_d1;
             if (do_pf_l) {
-                if (c.tf_vk_l0_submit_async(eng.vk) != 0) return error.VkSubmitFailed;
+                if (c.tf_vk_l0_submit_async(eng.vk) != 0) {
+                std.debug.print("VK_SUBMIT_FAIL at line {d}\n", .{@src().line});
+                return error.VkSubmitFailed;
+            }
                 const st_p0: u64 = if (st_on) nowNs() else 0;
                 eng.ec.prefetchNextM2(&eng.r, L + 1, saved_pf0[0..eng.TK], saved_pf1[0..eng.TK], eng.pf_max);
                 if (st_on) step_timing.prefetch_ns += nowNs() - st_p0;
-                if (c.tf_vk_l0_wait(eng.vk) != 0) return error.VkSubmitFailed;
+                if (c.tf_vk_l0_wait(eng.vk) != 0) {
+                std.debug.print("VK_SUBMIT_FAIL at line {d}\n", .{@src().line});
+                return error.VkSubmitFailed;
+            }
             } else {
-                if (c.tf_vk_l0_submit_wait(eng.vk) != 0) return error.VkSubmitFailed;
+                if (c.tf_vk_l0_submit_wait(eng.vk) != 0) {
+                std.debug.print("VK_SUBMIT_FAIL at line {d}\n", .{@src().line});
+                return error.VkSubmitFailed;
+            }
             }
             if (st_on) {
                 step_timing.gpu_ns += nowNs() - st_s0;
@@ -3819,6 +3843,7 @@ pub const VkQwen4Engine = struct {
     /// only the expert reads change: per layer, the union of the chunk's picks is loaded once.
     /// toks.len must be a multiple of the unit size and <= prefillChunkTokens().
     pub fn prefillChunk(eng: *VkQwen4Engine, toks: []const u32, mtp_next: u32) !void {
+        if (std.c.getenv("TF_VK_CK_SUBMIT_UNITS")) |v| ck_submit_units = @max(@as(usize, 1), std.fmt.parseInt(usize, std.mem.span(v), 10) catch 64);
         const ck: *ChunkPrefill = if (eng.ck) |*k| k else return error.PrefillChunkOff;
         if (toks.len == 0) return;
         const ut: usize = ck.unit_tok;
@@ -4279,7 +4304,10 @@ pub const VkQwen4Engine = struct {
                         c.tf_vk_l0_barrier(vk);
                     }
                 }
-                if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
+                if (c.tf_vk_l0_submit_wait(vk) != 0) {
+                std.debug.print("VK_SUBMIT_FAIL at line {d}\n", .{@src().line});
+                return error.VkSubmitFailed;
+            }
                 const tp1: u64 = if (do_prof) nowNs() else 0;
                 t_a1_ns += tp1 - tp0;
 
@@ -4319,7 +4347,10 @@ pub const VkQwen4Engine = struct {
                         c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_Q4_GEMV_SN_MB, ls.s_b_mb, &pc_b_mb, @sizeOf(PcQ4SnMb), (eng.VH + 15) / 16, (n_tok + 3) / 4, 1);
                         const pc_a_mb: PcQ4SnMb = .{ .n = eng.VH, .k = eng.D, .out_off = eng.CH + eng.VW + eng.VH, .act = 0, .streams = eng.S, .y_stride = eng.PW_STRIDE, .n_tok = n_tok };
                         c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_Q4_GEMV_SN_MB, ls.s_a_mb, &pc_a_mb, @sizeOf(PcQ4SnMb), (eng.VH + 15) / 16, (n_tok + 3) / 4, 1);
-                        if (c.tf_vk_l0_submit_async(vk) != 0) return error.VkSubmitFailed;
+                        if (c.tf_vk_l0_submit_async(vk) != 0) {
+                std.debug.print("VK_SUBMIT_FAIL at line {d}\n", .{@src().line});
+                return error.VkSubmitFailed;
+            }
                         if (do_prof) t_a3_ns += nowNs() - ta3_0;
                         gpu_in_flight = true;
                     }
@@ -4347,7 +4378,10 @@ pub const VkQwen4Engine = struct {
                         if (do_prof) t_a2_ns += ta3_1 - ta2_0;
 
                         if (gpu_in_flight) {
-                            if (c.tf_vk_l0_wait(vk) != 0) return error.VkSubmitFailed;
+                            if (c.tf_vk_l0_wait(vk) != 0) {
+                std.debug.print("VK_SUBMIT_FAIL at line {d}\n", .{@src().line});
+                return error.VkSubmitFailed;
+            }
                             gpu_in_flight = false;
                         }
                         if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
@@ -4363,13 +4397,19 @@ pub const VkQwen4Engine = struct {
                             const pc_qa_mb: PcQsaAttnMb = .{ .nq = eng.NQ, .nkv = eng.NKV, .hd = eng.HD, .pos0 = pos0 + r0, .n_tok = m, .qsa_pw = eng.QSA_PW, .scale = sc, .tok_off = r0 };
                             c.tf_vk_l0_dispatch(vk, c.VK_PIPE_QSA_ATTN_MB, ls.s_qsa_attn_mb, &pc_qa_mb, @sizeOf(PcQsaAttnMb), eng.NQ, (m + 3) / 4, 1);
                         }
-                        if (c.tf_vk_l0_submit_async(vk) != 0) return error.VkSubmitFailed;
+                        if (c.tf_vk_l0_submit_async(vk) != 0) {
+                std.debug.print("VK_SUBMIT_FAIL at line {d}\n", .{@src().line});
+                return error.VkSubmitFailed;
+            }
                         gpu_in_flight = true;
                         if (do_prof) t_a3_ns += nowNs() - ta3_1;
                     }
                     const ta3_end0: u64 = if (do_prof) nowNs() else 0;
                     if (gpu_in_flight) {
-                        if (c.tf_vk_l0_wait(vk) != 0) return error.VkSubmitFailed;
+                        if (c.tf_vk_l0_wait(vk) != 0) {
+                std.debug.print("VK_SUBMIT_FAIL at line {d}\n", .{@src().line});
+                return error.VkSubmitFailed;
+            }
                     }
                     if (ls.is_linear) {
                         eng.pos = @intCast(pos0 + (n_units - 1) * 2);
@@ -4470,7 +4510,10 @@ pub const VkQwen4Engine = struct {
                         c.tf_vk_l0_barrier(vk);
                     }
                 }
-                if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
+                if (c.tf_vk_l0_submit_wait(vk) != 0) {
+                std.debug.print("VK_SUBMIT_FAIL at line {d}\n", .{@src().line});
+                return error.VkSubmitFailed;
+            }
                 const tp3: u64 = if (do_prof) nowNs() else 0;
                 t_a3_ns += tp3 - tp2;
                 }
@@ -4519,7 +4562,10 @@ pub const VkQwen4Engine = struct {
                         if (do_prof) t_a4_ns += ta5_0 - ta4_0;
 
                         if (gpu_in_flight) {
-                            if (c.tf_vk_l0_wait(vk) != 0) return error.VkSubmitFailed;
+                            if (c.tf_vk_l0_wait(vk) != 0) {
+                std.debug.print("VK_SUBMIT_FAIL at line {d}\n", .{@src().line});
+                return error.VkSubmitFailed;
+            }
                             gpu_in_flight = false;
                         }
                         if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
@@ -4536,13 +4582,19 @@ pub const VkQwen4Engine = struct {
                         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_ROUTER_LOGITS_MB, ls.s_router_logits_mb, &pc_rl_mb, @sizeOf(PcRouterLogitsMb), r_wg, (m + 3) / 4, 1);
                         const pc_tk_mb: PcRouteTopkMb = .{ .experts = eng.NE, .topk = eng.TK, .log_stride = RLOG_STRIDE_B / 4, .pick_stride = PICKS_STRIDE_B / 4, .n_tok = m, .tok_off = r0 };
                         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_ROUTE_TOPK_MB, ck.s_route_topk_mb, &pc_tk_mb, @sizeOf(PcRouteTopkMb), m, 1, 1);
-                        if (c.tf_vk_l0_submit_async(vk) != 0) return error.VkSubmitFailed;
+                        if (c.tf_vk_l0_submit_async(vk) != 0) {
+                std.debug.print("VK_SUBMIT_FAIL at line {d}\n", .{@src().line});
+                return error.VkSubmitFailed;
+            }
                         gpu_in_flight = true;
                         if (do_prof) t_a5_ns += nowNs() - ta5_0;
                     }
                     const ta5_end0: u64 = if (do_prof) nowNs() else 0;
                     if (gpu_in_flight) {
-                        if (c.tf_vk_l0_wait(vk) != 0) return error.VkSubmitFailed;
+                        if (c.tf_vk_l0_wait(vk) != 0) {
+                std.debug.print("VK_SUBMIT_FAIL at line {d}\n", .{@src().line});
+                return error.VkSubmitFailed;
+            }
                     }
                     if (do_prof) t_a5_ns += nowNs() - ta5_end0;
                 } else {
@@ -4600,7 +4652,10 @@ pub const VkQwen4Engine = struct {
                         c.tf_vk_l0_barrier(vk);
                     }
                 }
-                if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
+                if (c.tf_vk_l0_submit_wait(vk) != 0) {
+                std.debug.print("VK_SUBMIT_FAIL at line {d}\n", .{@src().line});
+                return error.VkSubmitFailed;
+            }
                 if (do_prof) t_a5_ns += nowNs() - tp4;
                 }
             } else {
@@ -4625,7 +4680,10 @@ pub const VkQwen4Engine = struct {
                     eng.copyBytes(ck.s_snap_inj, 0, sb + ck.off_inj, ck.sz_inj);
                     c.tf_vk_l0_barrier(vk);
                 }
-                if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
+                if (c.tf_vk_l0_submit_wait(vk) != 0) {
+                std.debug.print("VK_SUBMIT_FAIL at line {d}\n", .{@src().line});
+                return error.VkSubmitFailed;
+            }
             }
 
             // Phase B: union of the chunk's routed experts for layer L, loaded once and pinned.
@@ -4698,7 +4756,10 @@ pub const VkQwen4Engine = struct {
                 c.tf_vk_l0_dispatch(vk, c.VK_PIPE_SHARED_GUA_Q4_MB, ls.s_sh_gua_mb, &pc_sg_mb, @sizeOf(PcShGuaMb), (eng.MI + 3) / 4, (n_tok_c + 3) / 4, 1);
                 const pc_sd_mb: PcQ4SnMb = .{ .n = eng.D, .k = eng.MI, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.D, .n_tok = n_tok_c };
                 c.tf_vk_l0_dispatch(vk, c.VK_PIPE_Q4_GEMV_SN_MB, ls.s_sh_down_mb, &pc_sd_mb, @sizeOf(PcQ4SnMb), (eng.D + 15) / 16, (n_tok_c + 3) / 4, 1);
-                if (c.tf_vk_l0_submit_async(vk) != 0) return error.VkSubmitFailed;
+                if (c.tf_vk_l0_submit_async(vk) != 0) {
+                std.debug.print("VK_SUBMIT_FAIL at line {d}\n", .{@src().line});
+                return error.VkSubmitFailed;
+            }
 
                 var total_pin: usize = 0;
                 defer eng.ec.unpin(ck.pin_list[0..total_pin]);
@@ -4746,7 +4807,10 @@ pub const VkQwen4Engine = struct {
 
                     if (gpu_in_flight) {
                         const tgw0: u64 = if (do_prof) nowNs() else 0;
-                        if (c.tf_vk_l0_wait(vk) != 0) return error.VkSubmitFailed;
+                        if (c.tf_vk_l0_wait(vk) != 0) {
+                std.debug.print("VK_SUBMIT_FAIL at line {d}\n", .{@src().line});
+                return error.VkSubmitFailed;
+            }
                         if (do_prof) t_b_gpu_wait_ns += nowNs() - tgw0;
                         gpu_in_flight = false;
                     }
@@ -4776,7 +4840,10 @@ pub const VkQwen4Engine = struct {
                         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_MOE_DOWN_MB, s_down, &pc_md_mb, @sizeOf(PcMoeDownMb), (eng.D + 3) / 4, nb_tiles, 1);
                     }
                     if (bi + 1 < n_batches) {
-                        if (c.tf_vk_l0_submit_async(vk) != 0) return error.VkSubmitFailed;
+                        if (c.tf_vk_l0_submit_async(vk) != 0) {
+                std.debug.print("VK_SUBMIT_FAIL at line {d}\n", .{@src().line});
+                return error.VkSubmitFailed;
+            }
                         gpu_in_flight = true;
                     } else {
                         const pc_cb_mb: PcCombM2 = .{ .hidden = eng.D, .topk = eng.TK, .wt_stride = PICKS_STRIDE_B / 4 };
@@ -4784,7 +4851,10 @@ pub const VkQwen4Engine = struct {
                         const pc_wb_mb: PcWbM2 = .{ .hidden = eng.D, .streams = eng.S, .round_hf = 1, .inj_stride = INJ_STRIDE_B / 2 };
                         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_WRITEBACK_M2, ck.s_wb_mb, &pc_wb_mb, @sizeOf(PcWbM2), eng.D / 128, eng.S, n_tok_c);
                         const tgw1: u64 = if (do_prof) nowNs() else 0;
-                        if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
+                        if (c.tf_vk_l0_submit_wait(vk) != 0) {
+                std.debug.print("VK_SUBMIT_FAIL at line {d}\n", .{@src().line});
+                return error.VkSubmitFailed;
+            }
                         if (do_prof) t_b_gpu_wait_ns += nowNs() - tgw1;
                     }
                 }
@@ -4917,7 +4987,10 @@ pub const VkQwen4Engine = struct {
                     };
                     c.tf_vk_l0_dispatch(vk, c.VK_PIPE_MOE_DOWN_MB, ck.s_moe_down_mb, &pc_md_mb, @sizeOf(PcMoeDownMb), (eng.D + 3) / 4, n_moe_tiles, 1);
                     if (do_prof) {
-                        if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
+                        if (c.tf_vk_l0_submit_wait(vk) != 0) {
+                std.debug.print("VK_SUBMIT_FAIL at line {d}\n", .{@src().line});
+                return error.VkSubmitFailed;
+            }
                         t_c_routed_ns += nowNs() - tpc0;
                         if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
                     }
@@ -4944,6 +5017,12 @@ pub const VkQwen4Engine = struct {
                             if (ut == 2) eng.recordSharedCombineWbM2(ls) else eng.recordSharedCombineWb(ls);
                             eng.copyBytes(ck.s_h_out, 0, u * ck.h_bytes, ck.h_bytes);
                             c.tf_vk_l0_barrier(vk);
+                            // Keep each GPU submit short: very long per-unit command buffers lose the device
+                            // on Adreno (VK_ERROR_DEVICE_LOST at 512+ token chunks).
+                            if ((u + 1) % ck_submit_units == 0 and u + 1 < n_units) {
+                                if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
+                                if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
+                            }
                         }
                     }
                 } else {
@@ -4962,9 +5041,18 @@ pub const VkQwen4Engine = struct {
                         if (ut == 2) eng.recordMoeM2(ls, ck.n_uniq[u]) else eng.recordMoe(ls);
                         eng.copyBytes(ck.s_h_out, 0, u * ck.h_bytes, ck.h_bytes);
                         c.tf_vk_l0_barrier(vk);
+                            // Keep each GPU submit short: very long per-unit command buffers lose the device
+                            // on Adreno (VK_ERROR_DEVICE_LOST at 512+ token chunks).
+                            if ((u + 1) % ck_submit_units == 0 and u + 1 < n_units) {
+                                if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
+                                if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
+                            }
                     }
                 }
-                if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
+                if (c.tf_vk_l0_submit_wait(vk) != 0) {
+                std.debug.print("VK_SUBMIT_FAIL at line {d}\n", .{@src().line});
+                return error.VkSubmitFailed;
+            }
                 if (do_prof) t_c_ns += nowNs() - tpc0;
             }
         }
@@ -4997,7 +5085,10 @@ pub const VkQwen4Engine = struct {
                     eng.mtp_pos += 1;
                     c.tf_vk_l0_barrier(vk);
                 }
-                if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
+                if (c.tf_vk_l0_submit_wait(vk) != 0) {
+                std.debug.print("VK_SUBMIT_FAIL at line {d}\n", .{@src().line});
+                return error.VkSubmitFailed;
+            }
             } else {
                 for (0..n_units) |u| {
                     @memcpy(eng.b_h.ptr[0..ck.h_bytes], ck.b_h.ptr[u * ck.h_bytes ..][0..ck.h_bytes]);
@@ -5116,7 +5207,10 @@ pub const VkQwen4Engine = struct {
         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_QSA_PREP, ms.s_qsa_prep, &pc_qp, @sizeOf(PcQsaPrep), eng.NQ + eng.NKV, 1, 1);
 
         if (!do_draft) {
-            if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
+            if (c.tf_vk_l0_submit_wait(vk) != 0) {
+                std.debug.print("VK_SUBMIT_FAIL at line {d}\n", .{@src().line});
+                return error.VkSubmitFailed;
+            }
             eng.mtp_pos += 1;
             return 0;
         }
@@ -5138,7 +5232,10 @@ pub const VkQwen4Engine = struct {
         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_ROUTER_LOGITS, ms.s_router_logits, &pc_rl, @sizeOf(PcRouterLogits), (eng.NE + 2) / 2, 1, 1);
         const pc_tk: PcRouteTopk = .{ .experts = eng.NE, .topk = eng.TK };
         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_ROUTE_TOPK, eng.s_route_topk, &pc_tk, @sizeOf(PcRouteTopk), 1, 1, 1);
-        if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
+        if (c.tf_vk_l0_submit_wait(vk) != 0) {
+                std.debug.print("VK_SUBMIT_FAIL at line {d}\n", .{@src().line});
+                return error.VkSubmitFailed;
+            }
 
         try eng.ec.demand8(&eng.r, 40, eng.b_picks.asU32()[0..eng.TK]);
 
@@ -5168,7 +5265,10 @@ pub const VkQwen4Engine = struct {
         const pc_am: PcArgmax = .{ .vocab = eng.VOCAB };
         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_ARGMAX_P1, eng.s_argmax_p1, &pc_am, @sizeOf(PcArgmax), 256, 1, 1);
         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_ARGMAX_P2, eng.s_argmax_p2, &pc_am, 0, 1, 1, 1);
-        if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
+        if (c.tf_vk_l0_submit_wait(vk) != 0) {
+                std.debug.print("VK_SUBMIT_FAIL at line {d}\n", .{@src().line});
+                return error.VkSubmitFailed;
+            }
         eng.mtp_pos += 1;
         const am_out = eng.b_am_out.asU32();
         if (am_out[1] != 0) return error.NonfiniteLogit;
