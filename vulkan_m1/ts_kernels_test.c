@@ -1,0 +1,382 @@
+// Host check of the ternary expert kernels (ts_rot, moe_ptq_gate_up, moe_ptq_down) on any desktop Vulkan GPU with
+// 32-lane (or wider) subgroups. One MoE layer at Qwen4 sizes (d_model 2048, d_ff 512), with experts mixed between
+// one- and two-plane records spread over both weight buffers and one routed expert not resident, is run on the GPU
+// and compared with a double-precision reference built from the verbatim decoders in ts_gears_ref.c.
+// usage: ts_kernels_test <spv dir>   (TS_VK_DEVICE picks the device by name substring; default: first discrete GPU)
+#define main ts_gears_ref_main
+#include "ts_gears_ref.c"
+#undef main
+
+#include <math.h>
+#include <vulkan/vulkan.h>
+
+#define D_MODEL 2048
+#define D_FF 512
+#define N_EXP 6
+#define N_SLOTS 5
+#define ROT 128
+
+#define CK(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) { fprintf(stderr, "%s: %d\n", #x, r_); exit(1); } } while (0)
+
+static VkDevice dev;
+static VkPhysicalDevice phys;
+static VkQueue queue;
+static uint32_t family;
+static VkPhysicalDeviceMemoryProperties memp;
+
+typedef struct { VkBuffer b; VkDeviceMemory m; void * p; size_t n; } Buf;
+
+static Buf mkbuf(size_t n) {
+    Buf r = { .n = n };
+    VkBufferCreateInfo bi = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = n,
+                              .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT };
+    CK(vkCreateBuffer(dev, &bi, NULL, &r.b));
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(dev, r.b, &req);
+    uint32_t want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, ti = UINT32_MAX;
+    for (uint32_t i = 0; i < memp.memoryTypeCount; ++i)
+        if ((req.memoryTypeBits & (1u << i)) && (memp.memoryTypes[i].propertyFlags & want) == want) { ti = i; break; }
+    if (ti == UINT32_MAX) { fprintf(stderr, "no host-visible memory\n"); exit(1); }
+    VkMemoryAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size,
+                                .memoryTypeIndex = ti };
+    CK(vkAllocateMemory(dev, &ai, NULL, &r.m));
+    CK(vkBindBufferMemory(dev, r.b, r.m, 0));
+    CK(vkMapMemory(dev, r.m, 0, VK_WHOLE_SIZE, 0, &r.p));
+    memset(r.p, 0, n);
+    return r;
+}
+
+static uint32_t * readspv(const char * dir, const char * name, size_t * n) {
+    char path[4096];
+    snprintf(path, sizeof path, "%s/%s", dir, name);
+    FILE * f = fopen(path, "rb");
+    if (!f) { fprintf(stderr, "open %s\n", path); exit(1); }
+    fseek(f, 0, SEEK_END);
+    *n = (size_t) ftell(f);
+    fseek(f, 0, SEEK_SET);
+    uint32_t * p = malloc(*n);
+    if (fread(p, 1, *n, f) != *n) { fprintf(stderr, "read %s\n", path); exit(1); }
+    fclose(f);
+    return p;
+}
+
+// Run one dispatch of spv `name` with the given buffers bound to 0..nb-1 and push constants.
+static void run(const char * dir, const char * name, Buf * bufs, int nb, const void * pc, uint32_t pcn,
+                uint32_t gx, uint32_t gy) {
+    size_t n;
+    uint32_t * code = readspv(dir, name, &n);
+    VkShaderModuleCreateInfo si = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = n, .pCode = code };
+    VkShaderModule sm;
+    CK(vkCreateShaderModule(dev, &si, NULL, &sm));
+    VkDescriptorSetLayoutBinding lb[8];
+    for (int i = 0; i < nb; ++i)
+        lb[i] = (VkDescriptorSetLayoutBinding) { .binding = (uint32_t) i, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                                                 .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT };
+    VkDescriptorSetLayoutCreateInfo li = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                                           .bindingCount = (uint32_t) nb, .pBindings = lb };
+    VkDescriptorSetLayout dsl;
+    CK(vkCreateDescriptorSetLayout(dev, &li, NULL, &dsl));
+    VkPushConstantRange pr = { .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT, .size = pcn };
+    VkPipelineLayoutCreateInfo pli = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1,
+                                       .pSetLayouts = &dsl, .pushConstantRangeCount = 1, .pPushConstantRanges = &pr };
+    VkPipelineLayout pl;
+    CK(vkCreatePipelineLayout(dev, &pli, NULL, &pl));
+    VkComputePipelineCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+                   .module = sm, .pName = "main" },
+        .layout = pl };
+    VkPipeline pipe;
+    CK(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &ci, NULL, &pipe));
+    VkDescriptorPoolSize ps = { .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = (uint32_t) nb };
+    VkDescriptorPoolCreateInfo dpi = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1,
+                                       .poolSizeCount = 1, .pPoolSizes = &ps };
+    VkDescriptorPool pool;
+    CK(vkCreateDescriptorPool(dev, &dpi, NULL, &pool));
+    VkDescriptorSetAllocateInfo dai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = pool,
+                                        .descriptorSetCount = 1, .pSetLayouts = &dsl };
+    VkDescriptorSet ds;
+    CK(vkAllocateDescriptorSets(dev, &dai, &ds));
+    VkDescriptorBufferInfo dbi[8];
+    VkWriteDescriptorSet w[8];
+    for (int i = 0; i < nb; ++i) {
+        dbi[i] = (VkDescriptorBufferInfo) { .buffer = bufs[i].b, .range = VK_WHOLE_SIZE };
+        w[i] = (VkWriteDescriptorSet) { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds,
+                                        .dstBinding = (uint32_t) i, .descriptorCount = 1,
+                                        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &dbi[i] };
+    }
+    vkUpdateDescriptorSets(dev, (uint32_t) nb, w, 0, NULL);
+    VkCommandPoolCreateInfo cpi = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = family };
+    VkCommandPool cp;
+    CK(vkCreateCommandPool(dev, &cpi, NULL, &cp));
+    VkCommandBufferAllocateInfo cai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = cp,
+                                        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1 };
+    VkCommandBuffer cb;
+    CK(vkAllocateCommandBuffers(dev, &cai, &cb));
+    VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    CK(vkBeginCommandBuffer(cb, &bi));
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &ds, 0, NULL);
+    vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, pcn, pc);
+    vkCmdDispatch(cb, gx, gy, 1);
+    CK(vkEndCommandBuffer(cb));
+    VkSubmitInfo sub = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb };
+    CK(vkQueueSubmit(queue, 1, &sub, VK_NULL_HANDLE));
+    CK(vkQueueWaitIdle(queue));
+    vkDestroyCommandPool(dev, cp, NULL);
+    vkDestroyDescriptorPool(dev, pool, NULL);
+    vkDestroyPipeline(dev, pipe, NULL);
+    vkDestroyPipelineLayout(dev, pl, NULL);
+    vkDestroyDescriptorSetLayout(dev, dsl, NULL);
+    vkDestroyShaderModule(dev, sm, NULL);
+    free(code);
+}
+
+static void init_vk(void) {
+    VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_2 };
+    VkInstanceCreateInfo ii = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app };
+    VkInstance inst;
+    CK(vkCreateInstance(&ii, NULL, &inst));
+    uint32_t nd = 0;
+    CK(vkEnumeratePhysicalDevices(inst, &nd, NULL));
+    VkPhysicalDevice devs[16];
+    if (nd > 16) nd = 16;
+    CK(vkEnumeratePhysicalDevices(inst, &nd, devs));
+    const char * want = getenv("TS_VK_DEVICE");
+    phys = VK_NULL_HANDLE;
+    for (uint32_t i = 0; i < nd && !phys; ++i) {
+        VkPhysicalDeviceProperties p;
+        vkGetPhysicalDeviceProperties(devs[i], &p);
+        if (want ? strstr(p.deviceName, want) != NULL : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) phys = devs[i];
+    }
+    if (!phys) { fprintf(stderr, "no matching Vulkan device\n"); exit(1); }
+    VkPhysicalDeviceSubgroupProperties sg = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES };
+    VkPhysicalDeviceProperties2 p2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &sg };
+    vkGetPhysicalDeviceProperties2(phys, &p2);
+    fprintf(stderr, "device=\"%s\" subgroup=%u\n", p2.properties.deviceName, sg.subgroupSize);
+    if (sg.subgroupSize < 32 || !(sg.supportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT)) {
+        fprintf(stderr, "needs 32-lane subgroups with shuffle\n");
+        exit(1);
+    }
+    vkGetPhysicalDeviceMemoryProperties(phys, &memp);
+    uint32_t nq = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(phys, &nq, NULL);
+    VkQueueFamilyProperties qp[16];
+    if (nq > 16) nq = 16;
+    vkGetPhysicalDeviceQueueFamilyProperties(phys, &nq, qp);
+    family = UINT32_MAX;
+    for (uint32_t i = 0; i < nq; ++i) if (qp[i].queueFlags & VK_QUEUE_COMPUTE_BIT) { family = i; break; }
+    if (family == UINT32_MAX) { fprintf(stderr, "no compute queue\n"); exit(1); }
+    float prio = 1.0f;
+    VkDeviceQueueCreateInfo qi = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = family,
+                                   .queueCount = 1, .pQueuePriorities = &prio };
+    VkPhysicalDeviceVulkan12Features f12 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+                                             .storageBuffer8BitAccess = VK_TRUE, .shaderInt8 = VK_TRUE };
+    VkPhysicalDeviceVulkan11Features f11 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, .pNext = &f12,
+                                             .storageBuffer16BitAccess = VK_TRUE };
+    VkPhysicalDeviceFeatures2 f2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f11 };
+    f2.features.shaderInt16 = VK_TRUE;
+    VkDeviceCreateInfo di = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f2, .queueCreateInfoCount = 1,
+                              .pQueueCreateInfos = &qi };
+    CK(vkCreateDevice(phys, &di, NULL, &dev));
+    vkGetDeviceQueue(dev, family, 0, &queue);
+}
+
+static uint64_t krng = 0x9e3779b97f4a7c15ull;
+static uint32_t krnd(void) {
+    krng ^= krng << 13; krng ^= krng >> 7; krng ^= krng << 17;
+    return (uint32_t) (krng >> 16);
+}
+
+static uint16_t f32_to_f16(float x) {
+    _Float16 h = (_Float16) x;
+    uint16_t r;
+    memcpy(&r, &h, 2);
+    return r;
+}
+
+// A random ts_ptq1_0 block: valid base-3 bytes (< 243, the last two < 81) and a scale in [0.002, 0.02).
+static void rand_plane(uint8_t * b) {
+    for (int i = 0; i < 24; ++i) b[i] = (uint8_t) (krnd() % 243);
+    for (int i = 24; i < 26; ++i) b[i] = (uint8_t) (krnd() % 81);
+    uint16_t d = f32_to_f16(0.002f + 0.018f * (float) (krnd() % 10000) / 10000.0f);
+    memcpy(b + 26, &d, 2);
+}
+
+// Decode `rows` rows of `k` weights stored as consecutive blocks of `planes` planes.
+static void decode_rows(const uint8_t * src, int planes, int rows, int k, float * out) {
+    for (int r = 0; r < rows; ++r)
+        for (int b = 0; b < k / 128; ++b) {
+            const uint8_t * blk = src + ((size_t) r * (k / 128) + b) * 28 * planes;
+            float * o = out + (size_t) r * k + b * 128;
+            if (planes == 1) dequantize_row_ts_ptq1_0((const block_ts_ptq1_0 *) blk, o, 128);
+            else dequantize_row_ts_ptq2_0((const block_ts_ptq2_0 *) blk, o, 128);
+        }
+}
+
+static void rot_ref(const double * in, int len, int n, double * out) {
+    for (int b = 0; b < len / n; ++b)
+        for (int i = 0; i < n; ++i) {
+            double s = 0;
+            for (int j = 0; j < n; ++j) s += (__builtin_popcount((unsigned) (i & j)) & 1 ? -1.0 : 1.0) * in[b * n + j];
+            out[b * n + i] = s / sqrt((double) n);
+        }
+}
+
+static float bf16_to_f32(uint16_t h) {
+    uint32_t u = (uint32_t) h << 16;
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+
+static int fails = 0;
+// Largest error relative to the vector's RMS; layout or order mistakes show up as errors near 1.
+static void cmp(const char * what, const double * ref, const float * got, int n, double tol) {
+    double rms = 0, worst = 0;
+    for (int i = 0; i < n; ++i) rms += ref[i] * ref[i];
+    rms = sqrt(rms / n) + 1e-30;
+    for (int i = 0; i < n; ++i) { double e = fabs(ref[i] - got[i]) / rms; if (e > worst) worst = e; }
+    int ok = worst <= tol;
+    fails += !ok;
+    printf("%-28s max err/rms %.3g (tol %.0g) %s\n", what, worst, tol, ok ? "OK" : "FAIL");
+}
+
+int main(int argc, char ** argv) {
+    if (argc < 2) { fprintf(stderr, "usage: %s <spv dir>\n", argv[0]); return 2; }
+    const char * dir = argv[1];
+    init_vk();
+
+    // Experts 0..5: planes and buffer per expert; expert 4 is not resident.
+    const int planes[N_EXP] = { 2, 1, 2, 1, 2, 2 };
+    const int in_w1[N_EXP] = { 0, 1, 1, 0, 0, 1 };
+    const uint32_t ids[N_SLOTS] = { 3, 0, 4, 5, 1 };
+    size_t rec_bytes[N_EXP], off[2] = { 64, 128 }; // non-zero starts so offsets are exercised
+    uint32_t rec[N_EXP];
+    uint8_t * recs[N_EXP];
+    for (int e = 0; e < N_EXP; ++e) {
+        size_t gu = (size_t) 2 * D_FF * (D_MODEL / 128) * 28 * planes[e];
+        size_t dn = (size_t) D_MODEL * (D_FF / 128) * 28 * planes[e];
+        rec_bytes[e] = gu + dn;
+        recs[e] = malloc(rec_bytes[e]);
+        for (size_t b = 0; b < rec_bytes[e] / 28; ++b) rand_plane(recs[e] + b * 28);
+        rec[e] = (uint32_t) (off[in_w1[e]] / 4) | (in_w1[e] ? 0x80000000u : 0u);
+        off[in_w1[e]] += rec_bytes[e] + 4096;
+    }
+    rec[4] = 0xffffffffu;
+    Buf w0 = mkbuf(off[0]), w1 = mkbuf(off[1]);
+    for (int e = 0; e < N_EXP; ++e) {
+        if (e == 4) continue;
+        Buf * w = in_w1[e] ? &w1 : &w0;
+        memcpy((uint8_t *) w->p + (size_t) (rec[e] & 0x7fffffffu) * 4, recs[e], rec_bytes[e]);
+    }
+
+    // Input x in BF16, signs all +1 except a few flipped, to exercise the sign path.
+    Buf xb = mkbuf(D_MODEL * 2), sg = mkbuf(D_MODEL), xr = mkbuf(D_MODEL * 4);
+    double x[D_MODEL], xs[D_MODEL], xrr[D_MODEL];
+    for (int i = 0; i < D_MODEL; ++i) {
+        float v = ((float) (krnd() % 20001) - 10000.0f) / 5000.0f;
+        uint32_t u;
+        memcpy(&u, &v, 4);
+        uint16_t h = (uint16_t) (u >> 16);
+        ((uint16_t *) xb.p)[i] = h;
+        x[i] = bf16_to_f32(h);
+    }
+    int8_t * signs = sg.p;
+    for (int i = 0; i < D_MODEL; ++i) signs[i] = (i % 7 == 3) ? -1 : 1;
+    for (int i = 0; i < D_MODEL; ++i) xs[i] = x[i] * signs[i % ROT];
+    rot_ref(xs, D_MODEL, ROT, xrr);
+    struct { uint32_t len, n; float inv; } rpc = { D_MODEL, ROT, 1.0f / sqrtf((float) ROT) };
+    Buf rb[3] = { xb, sg, xr };
+    run(dir, "ts_rot_bf16.spv", rb, 3, &rpc, sizeof rpc, D_MODEL / ROT, 1);
+    cmp("rot_in (bf16 in)", xrr, xr.p, D_MODEL, 1e-6);
+
+    // Gate/up for every slot, one pipeline per gear over disjoint slot masks.
+    Buf idb = mkbuf(sizeof ids), recb = mkbuf(sizeof rec), hb = mkbuf((size_t) N_SLOTS * D_FF * 4);
+    memcpy(idb.p, ids, sizeof ids);
+    memcpy(recb.p, rec, sizeof rec);
+    uint32_t mask1 = 0, mask2 = 0;
+    for (int s = 0; s < N_SLOTS; ++s) {
+        if (planes[ids[s]] == 1) mask1 |= 1u << s;
+        else mask2 |= 1u << s;
+    }
+    Buf gb[6] = { xr, w0, w1, idb, recb, hb };
+    struct { uint32_t slots, n, k; } gpc;
+    gpc = (typeof(gpc)) { N_SLOTS | (mask1 << 8), D_FF, D_MODEL };
+    run(dir, "moe_ptq_gate_up_p1.spv", gb, 6, &gpc, sizeof gpc, (D_FF + 1) / 2, N_SLOTS);
+    gpc.slots = N_SLOTS | (mask2 << 8);
+    run(dir, "moe_ptq_gate_up_p2.spv", gb, 6, &gpc, sizeof gpc, (D_FF + 1) / 2, N_SLOTS);
+
+    // Reference: gate/up from the GPU's rotated x (checked above), so each stage is checked on its own.
+    static double h_ref[N_SLOTS * D_FF], hr_ref[N_SLOTS * D_FF], y_ref[N_SLOTS * D_MODEL];
+    float * guw = malloc(sizeof(float) * 2 * D_FF * D_MODEL), * dnw = malloc(sizeof(float) * D_MODEL * D_FF);
+    const float * xrg = xr.p;
+    for (int s = 0; s < N_SLOTS; ++s) {
+        int e = (int) ids[s];
+        if (e == 4) { for (int c = 0; c < D_FF; ++c) h_ref[s * D_FF + c] = 0; continue; }
+        decode_rows(recs[e], planes[e], 2 * D_FF, D_MODEL, guw);
+        for (int c = 0; c < D_FF; ++c) {
+            double g = 0, u = 0;
+            for (int i = 0; i < D_MODEL; ++i) {
+                g += (double) guw[(size_t) c * D_MODEL + i] * xrg[i];
+                u += (double) guw[(size_t) (D_FF + c) * D_MODEL + i] * xrg[i];
+            }
+            h_ref[s * D_FF + c] = g / (1.0 + exp(-g)) * u;
+        }
+    }
+    cmp("gate_up silu (mixed gears)", h_ref, hb.p, N_SLOTS * D_FF, 1e-5);
+
+    // Mid rotation per slot (FP32 in), then down.
+    Buf sg2 = mkbuf(D_FF), hrb = mkbuf((size_t) N_SLOTS * D_FF * 4);
+    for (int i = 0; i < D_FF; ++i) ((int8_t *) sg2.p)[i] = (i % 5 == 1) ? -1 : 1;
+    rpc = (typeof(rpc)) { D_FF, ROT, 1.0f / sqrtf((float) ROT) };
+    Buf mb[3] = { hb, sg2, hrb };
+    run(dir, "ts_rot_f32.spv", mb, 3, &rpc, sizeof rpc, D_FF / ROT, N_SLOTS);
+    for (int s = 0; s < N_SLOTS; ++s) {
+        double t[D_FF];
+        for (int i = 0; i < D_FF; ++i) t[i] = ((float *) hb.p)[s * D_FF + i] * ((int8_t *) sg2.p)[i % ROT];
+        rot_ref(t, D_FF, ROT, hr_ref + s * D_FF);
+    }
+    cmp("rot_mid (fp32 in, per slot)", hr_ref, hrb.p, N_SLOTS * D_FF, 1e-6);
+
+    Buf yb = mkbuf((size_t) N_SLOTS * D_MODEL * 2);
+    Buf db[6] = { hrb, w0, w1, idb, recb, yb };
+    struct { uint32_t slots, n, k, down_off; } dpc;
+    for (int p = 1; p <= 2; ++p) {
+        dpc = (typeof(dpc)) { N_SLOTS | ((p == 1 ? mask1 : mask2) << 8), D_MODEL, D_FF,
+                              (uint32_t) (2 * D_FF * (D_MODEL / 128) * 7 * p) };
+        run(dir, p == 1 ? "moe_ptq_down_p1.spv" : "moe_ptq_down_p2.spv", db, 6, &dpc, sizeof dpc, D_MODEL / 8, N_SLOTS);
+    }
+    const float * hrg = hrb.p;
+    for (int s = 0; s < N_SLOTS; ++s) {
+        int e = (int) ids[s];
+        if (e == 4) { for (int c = 0; c < D_MODEL; ++c) y_ref[s * D_MODEL + c] = 0; continue; }
+        decode_rows(recs[e] + (size_t) 2 * D_FF * (D_MODEL / 128) * 28 * planes[e], planes[e], D_MODEL, D_FF, dnw);
+        for (int c = 0; c < D_MODEL; ++c) {
+            double y = 0;
+            for (int i = 0; i < D_FF; ++i) y += (double) dnw[(size_t) c * D_FF + i] * hrg[s * D_FF + i];
+            y_ref[s * D_MODEL + c] = y;
+        }
+    }
+    static float y_got[N_SLOTS * D_MODEL];
+    for (int i = 0; i < N_SLOTS * D_MODEL; ++i) y_got[i] = bf16_to_f32(((uint16_t *) yb.p)[i]);
+    // BF16 output: each value must be within one BF16 step (2^-7 relative) of the reference, plus a tiny floor.
+    double rms = 0, worst = 0;
+    for (int i = 0; i < N_SLOTS * D_MODEL; ++i) rms += y_ref[i] * y_ref[i];
+    rms = sqrt(rms / (N_SLOTS * D_MODEL));
+    for (int i = 0; i < N_SLOTS * D_MODEL; ++i) {
+        double e = fabs(y_ref[i] - y_got[i]) / (fabs(y_ref[i]) * 0x1p-7 + rms * 1e-5);
+        if (e > worst) worst = e;
+    }
+    fails += worst > 1.0;
+    printf("%-28s max err/(1 bf16 step) %.3g %s\n", "down (mixed gears, bf16 out)", worst, worst <= 1.0 ? "OK" : "FAIL");
+
+    // The non-resident expert must give exact zeros.
+    int zero_ok = 1;
+    for (int c = 0; c < D_FF; ++c) zero_ok &= ((float *) hb.p)[2 * D_FF + c] == 0.0f;
+    for (int c = 0; c < D_MODEL; ++c) zero_ok &= ((uint16_t *) yb.p)[2 * D_MODEL + c] == 0;
+    fails += !zero_ok;
+    printf("%-28s %s\n", "non-resident expert zeros", zero_ok ? "OK" : "FAIL");
+
+    printf(fails ? "TS KERNELS FAIL\n" : "TS KERNELS OK\n");
+    return fails ? 1 : 0;
+}
