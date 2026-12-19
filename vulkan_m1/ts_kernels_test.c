@@ -260,10 +260,13 @@ static void cmp(const char * what, const double * ref, const float * got, int n,
     printf("%-28s max err/rms %.3g (tol %.0g) %s\n", what, worst, tol, ok ? "OK" : "FAIL");
 }
 
+static int golden_main(const char * dir, const char * pack_path, const char * golden_path);
+
 int main(int argc, char ** argv) {
-    if (argc < 2) { fprintf(stderr, "usage: %s <spv dir>\n", argv[0]); return 2; }
+    if (argc < 2) { fprintf(stderr, "usage: %s <spv dir> [experts_ts.bin golden.bin]\n", argv[0]); return 2; }
     const char * dir = argv[1];
     init_vk();
+    if (argc >= 4) return golden_main(dir, argv[2], argv[3]);
 
     // Experts 0..5: planes and buffer per expert; expert 4 is not resident.
     const int planes[N_EXP] = { 2, 1, 2, 1, 2, 2 };
@@ -432,4 +435,104 @@ int main(int argc, char ** argv) {
 
     printf(fails ? "TS KERNELS FAIL\n" : "TS KERNELS OK\n");
     return fails ? 1 : 0;
+}
+
+// Golden mode: run real experts from an experts_ts.bin pack through the kernels and compare each expert's output
+// with the exporter's golden values. golden.bin: u32 n_layers, then per layer u32 layer, u32 n_experts,
+// f32 x[d_model], then per expert u32 id and f32 y[d_model] (the exporter's float reference of down(rot_mid(h))).
+static uint64_t rd64le(const uint8_t * p) { uint64_t v; memcpy(&v, p, 8); return v; }
+static uint32_t rd32le(const uint8_t * p) { uint32_t v; memcpy(&v, p, 4); return v; }
+
+static int golden_main(const char * dir, const char * pack_path, const char * golden_path) {
+    FILE * pf = fopen(pack_path, "rb");
+    FILE * gf = fopen(golden_path, "rb");
+    if (!pf || !gf) { fprintf(stderr, "open failed\n"); return 2; }
+    uint8_t h[4096];
+    if (fread(h, 1, sizeof h, pf) != sizeof h || memcmp(h, "TFVTSPK1", 8) != 0) { fprintf(stderr, "bad pack\n"); return 2; }
+    const uint32_t n_exp = rd32le(h + 16), dm = rd32le(h + 20), dff = rd32le(h + 24);
+    const uint64_t index_off = rd64le(h + 32);
+    const uint32_t rin = rd32le(h + 164), rmid = rd32le(h + 168);
+    const uint64_t rin_off = rd64le(h + 172), rmid_off = rd64le(h + 180);
+    if (dm != D_MODEL || dff != D_FF) { fprintf(stderr, "dims %u x %u\n", dm, dff); return 2; }
+    printf("pack: %u experts/layer, rot_in %u, rot_mid %u\n", n_exp, rin, rmid);
+    // Sign vectors: offset 0 means all +1; otherwise int8 values in the file.
+    Buf sg_in = mkbuf(D_MODEL), sg_mid = mkbuf(D_FF);
+    int rn = rin ? (int) rin : ROT, rm = rmid ? (int) rmid : ROT;
+    for (int i = 0; i < D_MODEL; ++i) ((int8_t *) sg_in.p)[i] = 1;
+    for (int i = 0; i < D_FF; ++i) ((int8_t *) sg_mid.p)[i] = 1;
+    if (rin_off) { fseek(pf, (long) rin_off, SEEK_SET); if (fread(sg_in.p, 1, rin, pf) != rin) return 2; }
+    if (rmid_off) { fseek(pf, (long) rmid_off, SEEK_SET); if (fread(sg_mid.p, 1, rmid, pf) != rmid) return 2; }
+
+    uint32_t nl;
+    if (fread(&nl, 4, 1, gf) != 1) return 2;
+    const size_t max_rec = (size_t) 2 * D_FF * (D_MODEL / 128) * 56 + (size_t) D_MODEL * (D_FF / 128) * 56;
+    int worst_fail = 0;
+    for (uint32_t li = 0; li < nl; ++li) {
+        uint32_t layer, ne;
+        if (fread(&layer, 4, 1, gf) != 1 || fread(&ne, 4, 1, gf) != 1) return 2;
+        static float x[D_MODEL];
+        if (fread(x, 4, D_MODEL, gf) != D_MODEL) return 2;
+        uint32_t ids[64];
+        static float yref[64][D_MODEL];
+        for (uint32_t e = 0; e < ne; ++e)
+            if (fread(&ids[e], 4, 1, gf) != 1 || fread(yref[e], 4, D_MODEL, gf) != D_MODEL) return 2;
+        Buf w0 = mkbuf(max_rec * ne + 4096), w1 = mkbuf(4096), idb = mkbuf(4 * ne), recb = mkbuf(4 * n_exp);
+        uint32_t * rec = recb.p;
+        for (uint32_t e = 0; e < n_exp; ++e) rec[e] = 0xffffffffu;
+        uint32_t mask1 = 0, mask2 = 0, gu_words2 = 0, gu_words1 = 0;
+        size_t at = 0;
+        for (uint32_t e = 0; e < ne; ++e) {
+            uint8_t ent[24];
+            fseek(pf, (long) (index_off + ((uint64_t) layer * n_exp + ids[e]) * 24), SEEK_SET);
+            if (fread(ent, 1, 24, pf) != 24) return 2;
+            uint64_t off = rd64le(ent);
+            uint32_t gu = rd32le(ent + 8), dn = rd32le(ent + 12);
+            int g_gu = ent[16], g_dn = ent[17];
+            if (g_gu != g_dn || (g_gu != 3 && g_gu != 4)) { fprintf(stderr, "expert %u gears %d/%d not handled\n", ids[e], g_gu, g_dn); return 2; }
+            fseek(pf, (long) off, SEEK_SET);
+            if (fread((uint8_t *) w0.p + at, 1, gu + dn, pf) != gu + dn) return 2;
+            rec[ids[e]] = (uint32_t) (at / 4);
+            ((uint32_t *) idb.p)[e] = ids[e];
+            if (g_gu == 3) { mask1 |= 1u << e; gu_words1 = gu / 4; } else { mask2 |= 1u << e; gu_words2 = gu / 4; }
+            at += ((gu + dn + 4095) / 4096) * 4096;
+        }
+        // x -> rot_in (fp32 path), gate_up per gear, rot_mid per slot, down per gear.
+        Buf xb = mkbuf(D_MODEL * 4), xr = mkbuf(D_MODEL * 4), hb = mkbuf((size_t) ne * D_FF * 4), hrb = mkbuf((size_t) ne * D_FF * 4);
+        Buf yb = mkbuf((size_t) ne * D_MODEL * 2);
+        memcpy(xb.p, x, sizeof x);
+        struct { uint32_t len, n; float inv; } rpc = { D_MODEL, (uint32_t) rn, 1.0f / sqrtf((float) rn) };
+        Buf rb[3] = { xb, sg_in, xr };
+        run(dir, "ts_rot_f32.spv", rb, 3, &rpc, sizeof rpc, D_MODEL / rn, 1);
+        Buf gb[6] = { xr, w0, w1, idb, recb, hb };
+        struct { uint32_t slots, n, k; } gpc;
+        gpc = (typeof(gpc)) { ne | (mask1 << 8), D_FF, D_MODEL };
+        if (mask1) run(dir, "moe_ptq_gate_up_p1.spv", gb, 6, &gpc, sizeof gpc, (D_FF + 1) / 2, ne);
+        gpc.slots = ne | (mask2 << 8);
+        if (mask2) run(dir, "moe_ptq_gate_up_p2.spv", gb, 6, &gpc, sizeof gpc, (D_FF + 1) / 2, ne);
+        rpc = (typeof(rpc)) { D_FF, (uint32_t) rm, 1.0f / sqrtf((float) rm) };
+        Buf mb[3] = { hb, sg_mid, hrb };
+        run(dir, "ts_rot_f32.spv", mb, 3, &rpc, sizeof rpc, D_FF / rm, ne);
+        Buf db[6] = { hrb, w0, w1, idb, recb, yb };
+        struct { uint32_t slots, n, k, down_off; } dpc;
+        dpc = (typeof(dpc)) { ne | (mask1 << 8), D_MODEL, D_FF, gu_words1 };
+        if (mask1) run(dir, "moe_ptq_down_p1.spv", db, 6, &dpc, sizeof dpc, D_MODEL / 2, ne);
+        dpc = (typeof(dpc)) { ne | (mask2 << 8), D_MODEL, D_FF, gu_words2 };
+        if (mask2) run(dir, "moe_ptq_down_p2.spv", db, 6, &dpc, sizeof dpc, D_MODEL / 2, ne);
+        for (uint32_t e = 0; e < ne; ++e) {
+            double rms = 0, worst = 0;
+            for (int i = 0; i < D_MODEL; ++i) rms += (double) yref[e][i] * yref[e][i];
+            rms = sqrt(rms / D_MODEL);
+            for (int i = 0; i < D_MODEL; ++i) {
+                double got = bf16_to_f32(((uint16_t *) yb.p)[e * D_MODEL + i]);
+                double err = fabs(got - yref[e][i]) / (fabs(yref[e][i]) * 0x1p-7 + rms * 1e-4);
+                if (err > worst) worst = err;
+            }
+            int ok = worst <= 1.0;
+            worst_fail |= !ok;
+            printf("layer %2u expert %3u planes %d: max err/(1 bf16 step) %.3f %s\n", layer, ids[e],
+                   (mask2 >> e) & 1 ? 2 : 1, worst, ok ? "OK" : "FAIL");
+        }
+    }
+    printf(worst_fail ? "GOLDEN FAIL\n" : "GOLDEN OK\n");
+    return worst_fail;
 }
