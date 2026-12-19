@@ -16,6 +16,8 @@ for p in 1 2; do
 done
 "$GLSLC" --target-env=vulkan1.2 -O -DIN_BF16 "$S/ts_rot.comp" -o "$T/ts_rot_bf16.spv"
 "$GLSLC" --target-env=vulkan1.2 -O "$S/ts_rot.comp" -o "$T/ts_rot_f32.spv"
+"$GLSLC" --target-env=vulkan1.2 -O "$S/moe_ptq_gate_up_m2.comp" -o "$T/moe_ptq_gate_up_m2.spv"
+"$GLSLC" --target-env=vulkan1.2 -O "$S/moe_ptq_down_m2.comp" -o "$T/moe_ptq_down_m2.spv"
 # shellcheck disable=SC2086
 "$CC" -std=gnu11 -O2 -ffp-contract=off -Wall -Wno-unused-function $INC "$HERE/ts_kernels_test.c" -o "$T/ts_kernels_test" -lvulkan -lm
 "$T/ts_kernels_test" "$T"

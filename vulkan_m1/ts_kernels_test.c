@@ -399,6 +399,94 @@ int main(int argc, char ** argv) {
     fails += !zero_ok;
     printf("%-28s %s\n", "non-resident expert zeros", zero_ok ? "OK" : "FAIL");
 
+    // Token pair (draft head) kernels: each unique expert of the pair is read once and applied to every position
+    // that picked it. topk 4 here; position 0 picks experts 3,0,5,1 and position 1 picks 0,2,5,3.
+    {
+        enum { TK = 4, NU = 5 };
+        const uint32_t ue[NU] = { 3, 0, 5, 1, 2 };
+        const uint32_t us0[NU] = { 0, 1, 2, 3, 0xffffffffu };
+        const uint32_t us1[NU] = { 3, 0, 2, 0xffffffffu, 1 };
+        Buf unb = mkbuf(NU * 16), sib = mkbuf(N_EXP * 4), x2 = mkbuf(2 * D_MODEL * 4);
+        for (int u = 0; u < NU; ++u) {
+            uint32_t * q = (uint32_t *) unb.p + u * 4;
+            q[0] = ue[u]; q[1] = us0[u]; q[2] = us1[u]; q[3] = 0;
+        }
+        for (int e = 0; e < N_EXP; ++e)
+            ((uint32_t *) sib.p)[e] = e == 4 ? 0xffffffffu : ((rec[e] & 0x7fffffffu) | (in_w1[e] ? 0x80000000u : 0u) | (planes[e] == 2 ? 0x40000000u : 0u));
+        for (int i = 0; i < 2 * D_MODEL; ++i) ((float *) x2.p)[i] = ((float) (krnd() % 20001) - 10000.0f) / 5000.0f;
+        Buf h2 = mkbuf((size_t) 2 * TK * D_FF * 4), hr2 = mkbuf((size_t) 2 * TK * D_FF * 4), y2 = mkbuf((size_t) 2 * TK * D_MODEL * 2);
+        struct { uint32_t n_uniq, topk, n, k; } ppc = { NU, TK, D_FF, D_MODEL };
+        Buf g2[6] = { x2, w0, w1, unb, sib, h2 };
+        run(dir, "moe_ptq_gate_up_m2.spv", g2, 6, &ppc, sizeof ppc, (D_FF + 1) / 2, NU);
+        static double h2_ref[2 * TK * D_FF], hr2_ref[2 * TK * D_FF], y2_ref[2 * TK * D_MODEL];
+        const float * xg = x2.p;
+        for (int u = 0; u < NU; ++u) {
+            int e = (int) ue[u];
+            decode_rows(recs[e], planes[e], 2 * D_FF, D_MODEL, guw);
+            for (int pos = 0; pos < 2; ++pos) {
+                uint32_t sl = pos == 0 ? us0[u] : us1[u];
+                if (sl == 0xffffffffu) continue;
+                int row = pos == 0 ? (int) sl : TK + (int) sl;
+                for (int c = 0; c < D_FF; ++c) {
+                    double g = 0, v = 0;
+                    for (int i = 0; i < D_MODEL; ++i) {
+                        g += (double) guw[(size_t) c * D_MODEL + i] * xg[pos * D_MODEL + i];
+                        v += (double) guw[(size_t) (D_FF + c) * D_MODEL + i] * xg[pos * D_MODEL + i];
+                    }
+                    h2_ref[row * D_FF + c] = g / (1.0 + exp(-g)) * v;
+                }
+            }
+        }
+        cmp("pair gate_up (mixed gears)", h2_ref, h2.p, 2 * TK * D_FF, 1e-5);
+        rpc = (typeof(rpc)) { D_FF, ROT, 1.0f / sqrtf((float) ROT) };
+        Buf m2[3] = { h2, sg2, hr2 };
+        run(dir, "ts_rot_f32.spv", m2, 3, &rpc, sizeof rpc, D_FF / ROT, 2 * TK);
+        for (int r = 0; r < 2 * TK; ++r) {
+            double t[D_FF];
+            for (int i = 0; i < D_FF; ++i) t[i] = ((float *) h2.p)[r * D_FF + i] * ((int8_t *) sg2.p)[i % ROT];
+            rot_ref(t, D_FF, ROT, hr2_ref + r * D_FF);
+        }
+        cmp("pair rot_mid", hr2_ref, hr2.p, 2 * TK * D_FF, 1e-6);
+        ppc = (typeof(ppc)) { NU, TK, D_MODEL, D_FF };
+        Buf d2[6] = { hr2, w0, w1, unb, sib, y2 };
+        run(dir, "moe_ptq_down_m2.spv", d2, 6, &ppc, sizeof ppc, D_MODEL / 2, NU);
+        const float * hg = hr2.p;
+        for (int u = 0; u < NU; ++u) {
+            int e = (int) ue[u];
+            decode_rows(recs[e] + (size_t) 2 * D_FF * (D_MODEL / 128) * 28 * planes[e], planes[e], D_MODEL, D_FF, dnw);
+            for (int pos = 0; pos < 2; ++pos) {
+                uint32_t sl = pos == 0 ? us0[u] : us1[u];
+                if (sl == 0xffffffffu) continue;
+                int row = pos == 0 ? (int) sl : TK + (int) sl;
+                for (int c = 0; c < D_MODEL; ++c) {
+                    double y = 0;
+                    for (int i = 0; i < D_FF; ++i) y += (double) dnw[(size_t) c * D_FF + i] * hg[row * D_FF + i];
+                    y2_ref[row * D_MODEL + c] = y;
+                }
+            }
+        }
+        double r2 = 0, w2 = 0;
+        for (int i = 0; i < 2 * TK * D_MODEL; ++i) r2 += y2_ref[i] * y2_ref[i];
+        r2 = sqrt(r2 / (2 * TK * D_MODEL));
+        for (int i = 0; i < 2 * TK * D_MODEL; ++i) {
+            double e = fabs(y2_ref[i] - bf16_to_f32(((uint16_t *) y2.p)[i])) / (fabs(y2_ref[i]) * 0x1p-7 + r2 * 1e-5);
+            if (e > w2) w2 = e;
+        }
+        fails += w2 > 1.0;
+        printf("%-28s max err/(1 bf16 step) %.3g %s\n", "pair down (bf16 out)", w2, w2 <= 1.0 ? "OK" : "FAIL");
+        const char * bench2 = getenv("TS_BENCH");
+        if (bench2 && !fails) {
+            int reps = atoi(bench2);
+            if (reps < 1) reps = 100;
+            ppc = (typeof(ppc)) { NU, TK, D_FF, D_MODEL };
+            double t = run_reps(dir, "moe_ptq_gate_up_m2.spv", g2, 6, &ppc, sizeof ppc, (D_FF + 1) / 2, NU, reps);
+            printf("bench pair gate_up, %d experts %8.1f us\n", NU, t);
+            ppc = (typeof(ppc)) { NU, TK, D_MODEL, D_FF };
+            t = run_reps(dir, "moe_ptq_down_m2.spv", d2, 6, &ppc, sizeof ppc, D_MODEL / 2, NU, reps);
+            printf("bench pair down, %d experts    %8.1f us\n", NU, t);
+        }
+    }
+
     // TS_BENCH=<reps>: time each kernel at one decode position (5 slots here; Qwen4 routes 8), and report the
     // weight bytes each dispatch reads, so the speed can be read as GB/s.
     const char * bench = getenv("TS_BENCH");

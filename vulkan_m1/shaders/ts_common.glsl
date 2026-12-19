@@ -56,3 +56,39 @@ float row_dot(uint row_w, uint nb, uint lane, uint xbase) {
     }
     return acc;
 }
+
+// Two-input forms for the token-pair (draft head) step: one read of the weights serves both positions.
+// Plane count comes at run time (1 or 2), from the slot's info word.
+vec2 plane_part2(uint w0, LaneRole r, uint xa, uint xb) {
+    uint b = (W(w0 + (r.byte_ >> 2u)) >> (8u * (r.byte_ & 3u))) & 255u;
+    vec2 s = vec2(0.0);
+    const uint pow3[5] = uint[5](1u, 3u, 9u, 27u, 81u);
+    for (uint n = 0u; n < 4u; ++n) {
+        float t = float(int((((b * pow3[n]) & 255u) * 3u) >> 8u) - 1);
+        uint o = r.base + n * r.stride;
+        s.x = fma(t, XS(xa + o), s.x);
+        s.y = fma(t, XS(xb + o), s.y);
+    }
+    if (r.ntrits == 5u) {
+        float t = float(int((((b * 81u) & 255u) * 3u) >> 8u) - 1);
+        uint o = r.base + 4u * r.stride;
+        s.x = fma(t, XS(xa + o), s.x);
+        s.y = fma(t, XS(xb + o), s.y);
+    }
+    float d = unpackHalf2x16(W(w0 + 6u) >> 16u).x;
+    return s * d;
+}
+
+vec2 row_dot2(uint row_w, uint nb, uint planes, uint lane, uint xa, uint xb) {
+    LaneRole r = lane_role(lane);
+    vec2 acc = vec2(0.0);
+    uint bw = 7u * planes;
+    if (r.on) {
+        for (uint blk = 0u; blk < nb; ++blk) {
+            uint w0 = row_w + blk * bw;
+            acc += plane_part2(w0, r, xa + blk * 128u, xb + blk * 128u);
+            if (planes == 2u) acc += plane_part2(w0 + 7u, r, xa + blk * 128u, xb + blk * 128u);
+        }
+    }
+    return acc;
+}

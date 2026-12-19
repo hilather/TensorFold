@@ -1,0 +1,60 @@
+#version 450
+#include "common.glsl"
+
+// Ternary-plane cached MoE gate_proj + up_proj + SiLU for a token pair (the draft head's two positions).
+// X: the pair's rotated expert inputs, FP32 [2][k]. UNION[u] = (slot, slot0 or ~0, slot1 or ~0, -): each unique
+// expert of the pair, read once and applied to every position that picked it. SINFO[slot]: bits 0..29 the slot's
+// record word offset, bit 30 set for two planes, bit 31 picks W1 over W0.
+// H (FP32 [2*topk][n]) gets row s0 for position 0 and row topk + s1 for position 1, as moe_gate_up_silu_m2.
+// Dispatch: (ceil(n / 2), n_uniq, 1) with 64 threads; each 32-lane half takes one row.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { float X[]; };
+layout(set = 0, binding = 1) readonly buffer WBuf0 { uint W0[]; };
+layout(set = 0, binding = 2) readonly buffer WBuf1 { uint W1[]; };
+layout(set = 0, binding = 3) readonly buffer UnionBuf { uvec4 UNION[]; };
+layout(set = 0, binding = 4) readonly buffer SInfoBuf { uint SINFO[]; };
+layout(set = 0, binding = 5) writeonly buffer OutBuf { float H[]; };
+
+layout(push_constant) uniform PC {
+    uint n_uniq;
+    uint topk;
+    uint n;  // d_ff
+    uint k;  // d_model
+} pc;
+
+bool g_hi;
+uint W(uint i) { return g_hi ? W1[i] : W0[i]; }
+float XS(uint i) { return X[i]; }
+
+#include "ts_common.glsl"
+
+void main() {
+    uint nb = pc.k >> 7u;
+    uint lane = gl_LocalInvocationID.x & 31u;
+    uint c = gl_WorkGroupID.x * 2u + (gl_LocalInvocationID.x >> 5u);
+    uint u = gl_WorkGroupID.y;
+    if (u >= pc.n_uniq) return;
+    uvec4 ent = UNION[u];
+    bool has0 = ent.y != 0xffffffffu;
+    bool has1 = ent.z != 0xffffffffu;
+    uint info = SINFO[ent.x];
+    g_hi = (info & 0x80000000u) != 0u;
+    uint planes = ((info >> 30u) & 1u) + 1u;
+    uint base = info & 0x3fffffffu;
+    bool live = c < pc.n;
+    uint cc = live ? c : 0u;
+    uint xb = has1 ? pc.k : 0u;
+    uint xa = has0 ? 0u : xb;
+    uint row_words = nb * 7u * planes;
+    vec2 g = row_dot2(base + cc * row_words, nb, planes, lane, xa, xb);
+    vec2 v = row_dot2(base + (pc.n + cc) * row_words, nb, planes, lane, xa, xb);
+    g.x = xor_reduce32(g.x);
+    g.y = xor_reduce32(g.y);
+    v.x = xor_reduce32(v.x);
+    v.y = xor_reduce32(v.y);
+    if (live && lane == 0u) {
+        if (has0) H[ent.y * pc.n + c] = tf_silu(g.x) * v.x;
+        if (has1) H[(pc.topk + ent.z) * pc.n + c] = tf_silu(g.y) * v.y;
+    }
+}
