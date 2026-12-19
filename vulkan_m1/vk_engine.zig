@@ -1859,6 +1859,40 @@ const PcCopy = extern struct { src_off: u32, dst_off: u32, n: u32 };
 const INJ_STRIDE_B: usize = 256;
 const RLOG_STRIDE_B: usize = 1280;
 
+// TF_VK_STEP_TIMING=1: host-side wall-clock split of two-position steps, printed every 32 steps. front = embedding
+// and layer 0 attention; demand = waiting for this layer's experts (flash reads, uploads); record = building the
+// layer's command buffer; gpu = submit to fence (minus nothing: prefetch issue time is inside it and also shown).
+const StepTiming = struct {
+    steps: u64 = 0,
+    submits: u64 = 0,
+    total_ns: u64 = 0,
+    front_ns: u64 = 0,
+    demand_ns: u64 = 0,
+    record_ns: u64 = 0,
+    gpu_ns: u64 = 0,
+    prefetch_ns: u64 = 0,
+    fn report(t: *StepTiming) void {
+        const n: f64 = @floatFromInt(t.steps);
+        const ms = struct {
+            fn f(v: u64, k: f64) f64 {
+                return @as(f64, @floatFromInt(v)) / 1e6 / k;
+            }
+        }.f;
+        std.debug.print("VK_STEP_TIMING steps={d} per_step_ms total={d:.1} front={d:.1} demand={d:.1} record={d:.1} gpu_wait={d:.1} (prefetch_issue={d:.1}) other={d:.1} submits_per_step={d:.1}\n", .{
+            t.steps,                       ms(t.total_ns, n),  ms(t.front_ns, n), ms(t.demand_ns, n), ms(t.record_ns, n),
+            ms(t.gpu_ns, n),               ms(t.prefetch_ns, n),
+            ms(t.total_ns -| (t.front_ns + t.demand_ns + t.record_ns + t.gpu_ns), n),
+            @as(f64, @floatFromInt(t.submits)) / n,
+        });
+    }
+};
+var step_timing: StepTiming = .{};
+var step_timing_on: i8 = -1;
+fn stepTimingOn() bool {
+    if (step_timing_on < 0) step_timing_on = if (std.c.getenv("TF_VK_STEP_TIMING") != null) 1 else 0;
+    return step_timing_on == 1;
+}
+
 // TF_VK_ROUTE_TRACE=<path>: append each single-step layer's router logits (u32 pos, u32 layer, then the
 // NE + 1 FP32 logits as the GPU wrote them) for offline routing studies. Off unless set.
 var route_trace_fd: std.c.fd_t = -2;
@@ -3648,9 +3682,15 @@ pub const VkQwen4Engine = struct {
             }
         }
 
+        const st_on = stepTimingOn();
+        const st_t0: u64 = if (st_on) nowNs() else 0;
         if (c.tf_vk_l0_begin(eng.vk) != 0) return error.VkBeginFailed;
         eng.recordFrontM2(eng.layers[0]);
         if (c.tf_vk_l0_submit_wait(eng.vk) != 0) return error.VkSubmitFailed;
+        if (st_on) {
+            step_timing.front_ns += nowNs() - st_t0;
+            step_timing.submits += 1;
+        }
 
         const picks_u32 = eng.b_picks.asU32();
         const picks1_u32 = picks_u32[PICKS_STRIDE_B / 4 ..];
@@ -3665,7 +3705,10 @@ pub const VkQwen4Engine = struct {
                 @memcpy(&saved_pf0, pf_picks_u32[0..eng.TK]);
                 @memcpy(&saved_pf1, pf_picks1_u32[0..eng.TK]);
             }
+            const st_d0: u64 = if (st_on) nowNs() else 0;
             const n_uniq = try eng.ec.demandUnionM2(&eng.r, L, picks_u32[0..eng.TK], picks1_u32[0..eng.TK]);
+            const st_d1: u64 = if (st_on) nowNs() else 0;
+            if (st_on) step_timing.demand_ns += st_d1 - st_d0;
 
             if (c.tf_vk_l0_begin(eng.vk) != 0) return error.VkBeginFailed;
             eng.recordMoeM2(ls, n_uniq);
@@ -3705,12 +3748,20 @@ pub const VkQwen4Engine = struct {
                 c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_ARGMAX_P2, eng.s_argmax_p2, &pc_am, 0, 1, 1, 1);
                 c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_ARGMAX_P2, eng.s_argmax_p2_t1, &pc_am, 0, 1, 1, 1);
             }
+            const st_s0: u64 = if (st_on) nowNs() else 0;
+            if (st_on) step_timing.record_ns += st_s0 - st_d1;
             if (do_pf_l) {
                 if (c.tf_vk_l0_submit_async(eng.vk) != 0) return error.VkSubmitFailed;
+                const st_p0: u64 = if (st_on) nowNs() else 0;
                 eng.ec.prefetchNextM2(&eng.r, L + 1, saved_pf0[0..eng.TK], saved_pf1[0..eng.TK], eng.pf_max);
+                if (st_on) step_timing.prefetch_ns += nowNs() - st_p0;
                 if (c.tf_vk_l0_wait(eng.vk) != 0) return error.VkSubmitFailed;
             } else {
                 if (c.tf_vk_l0_submit_wait(eng.vk) != 0) return error.VkSubmitFailed;
+            }
+            if (st_on) {
+                step_timing.gpu_ns += nowNs() - st_s0;
+                step_timing.submits += 1;
             }
         }
 
@@ -3742,6 +3793,11 @@ pub const VkQwen4Engine = struct {
         } else {
             eng.ple_tail_toks = saved_ple_tail;
             if (force_accept == null) eng.mtp_rejected += 1;
+        }
+        if (st_on) {
+            step_timing.total_ns += nowNs() - st_t0;
+            step_timing.steps += 1;
+            if (step_timing.steps % 32 == 0) step_timing.report();
         }
         return .{ .id0 = id0, .id1 = id1, .accepted = is_accept };
     }
