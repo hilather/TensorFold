@@ -58,7 +58,24 @@ typedef struct {
     uint32_t buf_count;
     VkDescriptorSet sets[MAX_SETS];
     uint32_t set_count;
+    uint32_t n_disp;        /* dispatches recorded into cmd since the last begin */
+    int auto_flush_failed;  /* an automatic mid-buffer flush failed: the next submit reports it */
 } VkCtx;
+
+/* Very long command buffers lose the device on Adreno (VK_ERROR_DEVICE_LOST). When one buffer reaches
+ * TF_VK_AUTO_FLUSH dispatches (default 1024, 0 = off), it is submitted and waited for and recording goes on
+ * in a fresh buffer behind a full compute barrier: same commands, same order, so results are unchanged. */
+static uint32_t auto_flush_limit(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("TF_VK_AUTO_FLUSH");
+        v = e ? atoi(e) : 1024;
+        if (v < 0) v = 0;
+    }
+    return (uint32_t) v;
+}
+int tf_vk_l0_begin(void *opaque);
+int tf_vk_l0_submit_wait(void *opaque);
 
 static void drop_buf(VkCtx *c, VkBuf *b) {
     if (b->memory && b->mapped) vkUnmapMemory(c->device, b->memory);
@@ -413,6 +430,7 @@ int tf_vk_l0_begin(void *opaque) {
     VkCtx *c = (VkCtx *)opaque;
     if (!c) return -1;
     c->cur_cmd = c->cmd;
+    c->n_disp = 0;
     if (vkResetCommandBuffer(c->cur_cmd, 0) != VK_SUCCESS) return -1;
     VkCommandBufferBeginInfo bi = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -483,6 +501,22 @@ void tf_vk_l0_dispatch_nb(void *opaque, uint32_t pipe_id, int32_t set_id,
                           const void *pc, uint32_t pc_bytes,
                           uint32_t gx, uint32_t gy, uint32_t gz) {
     VkCtx *c = (VkCtx *)opaque;
+    uint32_t lim = auto_flush_limit();
+    if (lim && c->cur_cmd == c->cmd && ++c->n_disp > lim) {
+        if (tf_vk_l0_submit_wait(opaque) != 0 || tf_vk_l0_begin(opaque) != 0) {
+            c->auto_flush_failed = 1;
+            fprintf(stderr, "VK_L0 auto flush failed\n");
+            return;
+        }
+        c->n_disp = 1;
+        VkMemoryBarrier fb = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+        };
+        vkCmdPipelineBarrier(c->cur_cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0, 1, &fb, 0, NULL, 0, NULL);
+    }
     vkCmdBindPipeline(c->cur_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipes[pipe_id].pipe);
     vkCmdBindDescriptorSets(c->cur_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipes[pipe_id].pl,
                             0, 1, &c->sets[set_id], 0, NULL);
@@ -513,6 +547,7 @@ void tf_vk_l0_dispatch(void *opaque, uint32_t pipe_id, int32_t set_id,
 int tf_vk_l0_submit_async(void *opaque) {
     VkCtx *c = (VkCtx *)opaque;
     if (!c) return -1;
+    if (c->auto_flush_failed) { c->auto_flush_failed = 0; return -1; }
     VkMemoryBarrier mb = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
