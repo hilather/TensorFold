@@ -4,7 +4,7 @@
 // Ternary-plane cached MoE gate_proj + up_proj + SiLU: H[slot][c] = silu(gate_c . xr) * (up_c . xr), FP32 out.
 // xr is the rotated expert input (ts_rot.comp). Record layout per expert: d_ff gate rows, then d_ff up rows,
 // each row k/128 blocks. REC[eid] is the record's word offset: bit 31 picks W1 over W0, ~0u means not resident.
-// Dispatch: (ceil(n / rows_per_group), slots, 1) with 64 threads; a row takes lpr = min(32, 2*k/128) lanes.
+// Dispatch: (ceil(n / 2), slots, 1) with 64 threads; each 32-lane half takes one row.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer XBuf { float X[]; };
@@ -28,10 +28,8 @@ float XS(uint i) { return X[i]; }
 
 void main() {
     uint nb = pc.k >> 7u;
-    uint lpr = min(32u, 2u * nb);
-    uint rows_per_group = 64u / lpr;
-    uint lane = gl_LocalInvocationID.x % lpr;
-    uint c = gl_WorkGroupID.x * rows_per_group + gl_LocalInvocationID.x / lpr;
+    uint lane = gl_LocalInvocationID.x & 31u;
+    uint c = gl_WorkGroupID.x * 2u + (gl_LocalInvocationID.x >> 5u);
     uint slot = gl_WorkGroupID.y;
     uint n_slots = pc.slots & 255u;
     uint slot_mask = pc.slots >> 8u;
@@ -47,9 +45,9 @@ void main() {
     uint base = rec & 0x7fffffffu;
     uint row_words = nb * BLOCK_WORDS;
     uint cc = live ? c : 0u;
-    float g = row_dot(base + cc * row_words, nb, lane, lpr, 0u);
-    float u = row_dot(base + (pc.n + cc) * row_words, nb, lane, lpr, 0u);
-    g = group_reduce(g, lpr);
-    u = group_reduce(u, lpr);
+    float g = row_dot(base + cc * row_words, nb, lane, 0u);
+    float u = row_dot(base + (pc.n + cc) * row_words, nb, lane, 0u);
+    g = xor_reduce32(g);
+    u = xor_reduce32(u);
     if (live && lane == 0u) H[slot * pc.n + c] = tf_silu(g) * u;
 }

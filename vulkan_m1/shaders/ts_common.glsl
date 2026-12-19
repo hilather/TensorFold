@@ -8,58 +8,51 @@
 #endif
 #define BLOCK_WORDS (7u * PLANES)
 
-// Sum over the 5 trits of byte b (index base + n*stride) of t * x, with t in {-1, 0, 1}.
-float trit5(uint b, uint base, uint stride, uint ntrits) {
-    float s = 0.0;
-    uint p = 1u;
-    for (uint n = 0u; n < ntrits; ++n) {
-        uint q = (b * p) & 255u;
-        int t = int((q * 3u) >> 8u) - 1;
-        s += (t > 0) ? XS(base + n * stride) : ((t < 0) ? -XS(base + n * stride) : 0.0);
-        p *= 3u;
-    }
-    return s;
+// Lane roles inside a block, fixed for the whole row so X reads are contiguous across lanes:
+// lanes 0..15 take bytes 0..15 (5 trits at weight n*16 + m), lanes 16..23 bytes 16..23 (5 trits at 80 + n*8 + m),
+// lanes 24..25 bytes 24..25 (4 trits at 120 + n*2 + m); lanes 26..31 sit out (on = false).
+struct LaneRole { uint byte_; uint base; uint stride; uint ntrits; bool on; };
+
+LaneRole lane_role(uint lane) {
+    LaneRole r;
+    r.on = lane < 26u;
+    r.byte_ = min(lane, 25u);
+    if (lane < 16u) { r.base = lane; r.stride = 16u; r.ntrits = 5u; }
+    else if (lane < 24u) { r.base = 80u + (lane - 16u); r.stride = 8u; r.ntrits = 5u; }
+    else { r.base = 120u + (min(lane, 25u) - 24u); r.stride = 2u; r.ntrits = 4u; }
+    return r;
 }
 
-// One lane's share of one plane of one block: half 0 is bytes 0..15 (weights 0..79), half 1 bytes 16..25
-// (weights 80..127). Returns the plane's partial times its scale.
-float plane_half(uint w0, uint half_, uint xb) {
+// This lane's share of one plane at word w0, times the plane's scale.
+float plane_part(uint w0, LaneRole r, uint xb) {
+    uint b = (W(w0 + (r.byte_ >> 2u)) >> (8u * (r.byte_ & 3u))) & 255u;
+    // t * x with t in {-1, 0, 1} is exact as an FMA, so this is still add-only arithmetic.
     float s = 0.0;
-    if (half_ == 0u) {
-        for (uint wi = 0u; wi < 4u; ++wi) {
-            uint w = W(w0 + wi);
-            for (uint k = 0u; k < 4u; ++k) s += trit5((w >> (8u * k)) & 255u, xb + wi * 4u + k, 16u, 5u);
-        }
-    } else {
-        for (uint wi = 0u; wi < 2u; ++wi) {
-            uint w = W(w0 + 4u + wi);
-            for (uint k = 0u; k < 4u; ++k) s += trit5((w >> (8u * k)) & 255u, xb + 80u + wi * 4u + k, 8u, 5u);
-        }
-        uint w6 = W(w0 + 6u);
-        s += trit5(w6 & 255u, xb + 120u, 2u, 4u);
-        s += trit5((w6 >> 8u) & 255u, xb + 121u, 2u, 4u);
+    const uint pow3[5] = uint[5](1u, 3u, 9u, 27u, 81u);
+    for (uint n = 0u; n < 4u; ++n) {
+        float t = float(int((((b * pow3[n]) & 255u) * 3u) >> 8u) - 1);
+        s = fma(t, XS(xb + r.base + n * r.stride), s);
+    }
+    if (r.ntrits == 5u) {
+        float t = float(int((((b * 81u) & 255u) * 3u) >> 8u) - 1);
+        s = fma(t, XS(xb + r.base + 4u * r.stride), s);
     }
     float d = unpackHalf2x16(W(w0 + 6u) >> 16u).x;
     return s * d;
 }
 
-// Dot of one row (nb blocks of 128) with X, lanes [0, lpr) of a group of lpr lanes; lane j takes block j/2, half j%2.
-float row_dot(uint row_w, uint nb, uint lane, uint lpr, uint xbase) {
+// Dot of one row (nb blocks of 128) with X: a 32-lane group walks the blocks, each lane keeping its byte role.
+float row_dot(uint row_w, uint nb, uint lane, uint xbase) {
+    LaneRole r = lane_role(lane);
     float acc = 0.0;
-    for (uint j = lane; j < 2u * nb; j += lpr) {
-        uint blk = j >> 1u;
-        uint h = j & 1u;
-        uint w0 = row_w + blk * BLOCK_WORDS;
-        float v = plane_half(w0, h, xbase + blk * 128u);
+    if (r.on) {
+        for (uint blk = 0u; blk < nb; ++blk) {
+            uint w0 = row_w + blk * BLOCK_WORDS;
+            acc += plane_part(w0, r, xbase + blk * 128u);
 #if PLANES == 2
-        v += plane_half(w0 + 7u, h, xbase + blk * 128u);
+            acc += plane_part(w0 + 7u, r, xbase + blk * 128u);
 #endif
-        acc += v;
+        }
     }
     return acc;
-}
-
-float group_reduce(float v, uint lpr) {
-    for (uint o = lpr >> 1u; o > 0u; o >>= 1u) v += subgroupShuffleXor(v, o);
-    return v;
 }

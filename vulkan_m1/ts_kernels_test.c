@@ -8,6 +8,7 @@
 #undef main
 
 #include <math.h>
+#include <time.h>
 #include <vulkan/vulkan.h>
 
 #define D_MODEL 2048
@@ -61,8 +62,16 @@ static uint32_t * readspv(const char * dir, const char * name, size_t * n) {
 }
 
 // Run one dispatch of spv `name` with the given buffers bound to 0..nb-1 and push constants.
+static double run_reps(const char * dir, const char * name, Buf * bufs, int nb, const void * pc, uint32_t pcn,
+                       uint32_t gx, uint32_t gy, int reps);
 static void run(const char * dir, const char * name, Buf * bufs, int nb, const void * pc, uint32_t pcn,
                 uint32_t gx, uint32_t gy) {
+    run_reps(dir, name, bufs, nb, pc, pcn, gx, gy, 1);
+}
+
+// Records `reps` dispatches back to back (with a barrier between) and returns the wall time per dispatch in us.
+static double run_reps(const char * dir, const char * name, Buf * bufs, int nb, const void * pc, uint32_t pcn,
+                       uint32_t gx, uint32_t gy, int reps) {
     size_t n;
     uint32_t * code = readspv(dir, name, &n);
     VkShaderModuleCreateInfo si = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = n, .pCode = code };
@@ -117,11 +126,20 @@ static void run(const char * dir, const char * name, Buf * bufs, int nb, const v
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &ds, 0, NULL);
     vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, pcn, pc);
-    vkCmdDispatch(cb, gx, gy, 1);
+    VkMemoryBarrier mb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+                           .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT };
+    for (int r = 0; r < reps; ++r) {
+        if (r) vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb,
+                                    0, NULL, 0, NULL);
+        vkCmdDispatch(cb, gx, gy, 1);
+    }
     CK(vkEndCommandBuffer(cb));
+    struct timespec t0, t1;
     VkSubmitInfo sub = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb };
+    clock_gettime(CLOCK_MONOTONIC, &t0);
     CK(vkQueueSubmit(queue, 1, &sub, VK_NULL_HANDLE));
     CK(vkQueueWaitIdle(queue));
+    clock_gettime(CLOCK_MONOTONIC, &t1);
     vkDestroyCommandPool(dev, cp, NULL);
     vkDestroyDescriptorPool(dev, pool, NULL);
     vkDestroyPipeline(dev, pipe, NULL);
@@ -129,6 +147,7 @@ static void run(const char * dir, const char * name, Buf * bufs, int nb, const v
     vkDestroyDescriptorSetLayout(dev, dsl, NULL);
     vkDestroyShaderModule(dev, sm, NULL);
     free(code);
+    return ((t1.tv_sec - t0.tv_sec) * 1e6 + (t1.tv_nsec - t0.tv_nsec) / 1e3) / reps;
 }
 
 static void init_vk(void) {
@@ -344,7 +363,7 @@ int main(int argc, char ** argv) {
     for (int p = 1; p <= 2; ++p) {
         dpc = (typeof(dpc)) { N_SLOTS | ((p == 1 ? mask1 : mask2) << 8), D_MODEL, D_FF,
                               (uint32_t) (2 * D_FF * (D_MODEL / 128) * 7 * p) };
-        run(dir, p == 1 ? "moe_ptq_down_p1.spv" : "moe_ptq_down_p2.spv", db, 6, &dpc, sizeof dpc, D_MODEL / 8, N_SLOTS);
+        run(dir, p == 1 ? "moe_ptq_down_p1.spv" : "moe_ptq_down_p2.spv", db, 6, &dpc, sizeof dpc, D_MODEL / 2, N_SLOTS);
     }
     const float * hrg = hrb.p;
     for (int s = 0; s < N_SLOTS; ++s) {
@@ -376,6 +395,40 @@ int main(int argc, char ** argv) {
     for (int c = 0; c < D_MODEL; ++c) zero_ok &= ((uint16_t *) yb.p)[2 * D_MODEL + c] == 0;
     fails += !zero_ok;
     printf("%-28s %s\n", "non-resident expert zeros", zero_ok ? "OK" : "FAIL");
+
+    // TS_BENCH=<reps>: time each kernel at one decode position (5 slots here; Qwen4 routes 8), and report the
+    // weight bytes each dispatch reads, so the speed can be read as GB/s.
+    const char * bench = getenv("TS_BENCH");
+    if (bench && !fails) {
+        int reps = atoi(bench);
+        if (reps < 1) reps = 100;
+        size_t gu_b[3] = { 0 }, dn_b[3] = { 0 };
+        for (int s = 0; s < N_SLOTS; ++s) {
+            int e = (int) ids[s];
+            if (e == 4) continue;
+            gu_b[planes[e]] += (size_t) 2 * D_FF * (D_MODEL / 128) * 28 * planes[e];
+            dn_b[planes[e]] += (size_t) D_MODEL * (D_FF / 128) * 28 * planes[e];
+        }
+        rpc = (typeof(rpc)) { D_MODEL, ROT, 1.0f / sqrtf((float) ROT) };
+        double t = run_reps(dir, "ts_rot_bf16.spv", rb, 3, &rpc, sizeof rpc, D_MODEL / ROT, 1, reps);
+        printf("bench rot_in            %8.1f us\n", t);
+        for (int p = 1; p <= 2; ++p) {
+            gpc = (typeof(gpc)) { N_SLOTS | ((p == 1 ? mask1 : mask2) << 8), D_FF, D_MODEL };
+            t = run_reps(dir, p == 1 ? "moe_ptq_gate_up_p1.spv" : "moe_ptq_gate_up_p2.spv", gb, 6, &gpc, sizeof gpc,
+                         (D_FF + 1) / 2, N_SLOTS, reps);
+            printf("bench gate_up %d-plane    %8.1f us  %6.2f MB  %6.1f GB/s\n", p, t, gu_b[p] / 1e6, gu_b[p] / t / 1e3);
+        }
+        rpc = (typeof(rpc)) { D_FF, ROT, 1.0f / sqrtf((float) ROT) };
+        t = run_reps(dir, "ts_rot_f32.spv", mb, 3, &rpc, sizeof rpc, D_FF / ROT, N_SLOTS, reps);
+        printf("bench rot_mid           %8.1f us\n", t);
+        for (int p = 1; p <= 2; ++p) {
+            dpc = (typeof(dpc)) { N_SLOTS | ((p == 1 ? mask1 : mask2) << 8), D_MODEL, D_FF,
+                                  (uint32_t) (2 * D_FF * (D_MODEL / 128) * 7 * p) };
+            t = run_reps(dir, p == 1 ? "moe_ptq_down_p1.spv" : "moe_ptq_down_p2.spv", db, 6, &dpc, sizeof dpc,
+                         D_MODEL / 2, N_SLOTS, reps);
+            printf("bench down %d-plane       %8.1f us  %6.2f MB  %6.1f GB/s\n", p, t, dn_b[p] / 1e6, dn_b[p] / t / 1e3);
+        }
+    }
 
     printf(fails ? "TS KERNELS FAIL\n" : "TS KERNELS OK\n");
     return fails ? 1 : 0;
