@@ -1858,6 +1858,24 @@ const PcCopy = extern struct { src_off: u32, dst_off: u32, n: u32 };
 
 const INJ_STRIDE_B: usize = 256;
 const RLOG_STRIDE_B: usize = 1280;
+
+// TF_VK_ROUTE_TRACE=<path>: append each single-step layer's router logits (u32 pos, u32 layer, then the
+// NE + 1 FP32 logits as the GPU wrote them) for offline routing studies. Off unless set.
+var route_trace_fd: std.c.fd_t = -2;
+fn traceRoute(pos: u32, layer: usize, logits: []const u8) void {
+    if (route_trace_fd == -2) {
+        route_trace_fd = -1;
+        if (std.c.getenv("TF_VK_ROUTE_TRACE")) |p| {
+            route_trace_fd = std.c.open(p, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, @as(std.c.mode_t, 0o644));
+        }
+    }
+    if (route_trace_fd < 0) return;
+    var hdr: [8]u8 = undefined;
+    std.mem.writeInt(u32, hdr[0..4], pos, .little);
+    std.mem.writeInt(u32, hdr[4..8], @intCast(layer), .little);
+    _ = std.c.write(route_trace_fd, &hdr, 8);
+    _ = std.c.write(route_trace_fd, logits.ptr, logits.len);
+}
 const PICKS_STRIDE_B: usize = 256;
 
 /// TF_VK_PREFILL_CHUNK=N: prefill N prompt tokens per layer pass (layer-major), so each layer's routed
@@ -2154,6 +2172,7 @@ pub const VkQwen4Engine = struct {
 
     b_h: VkBuf,
     b_picks: VkBuf,
+    b_rlog: VkBuf,
     b_ple_emb: VkBuf,
     b_ple_tail: VkBuf,
     b_logits: VkBuf,
@@ -2986,6 +3005,7 @@ pub const VkQwen4Engine = struct {
             .ck = ck,
             .b_h = b_h,
             .b_picks = b_picks,
+            .b_rlog = b_rlog,
             .b_ple_emb = b_ple_emb,
             .b_ple_tail = b_ple_tail,
             .b_logits = b_logits,
@@ -3420,6 +3440,7 @@ pub const VkQwen4Engine = struct {
 
         for (0..eng.mc.layers) |L| {
             const ls = eng.layers[L];
+            traceRoute(eng.pos, L, eng.b_rlog.ptr[0 .. (eng.NE + 1) * 4]);
             try eng.ec.demand8(&eng.r, L, eng.b_picks.asU32()[0..eng.TK]);
 
             var spec_ids: [12]u32 = undefined;
