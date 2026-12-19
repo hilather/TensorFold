@@ -61,7 +61,11 @@ enum {
     VK_PIPE_GDN_RECUR_MB = 55,
     VK_PIPE_SHARED_GUA_Q4_MB = 56,
     VK_PIPE_DRY_PENALTY = 57,
-    VK_PIPE_COUNT = 58
+    VK_PIPE_TS_ROT_BF16 = 58,
+    VK_PIPE_TS_ROT_F32 = 59,
+    VK_PIPE_TS_GATE_UP_M2 = 60,
+    VK_PIPE_TS_DOWN_M2 = 61,
+    VK_PIPE_COUNT = 62
 };
 
 typedef struct TfVkSpv {
