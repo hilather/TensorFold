@@ -417,7 +417,7 @@ int main(int argc, char ** argv) {
         Buf h2 = mkbuf((size_t) 2 * TK * D_FF * 4), hr2 = mkbuf((size_t) 2 * TK * D_FF * 4), y2 = mkbuf((size_t) 2 * TK * D_MODEL * 2);
         struct { uint32_t n_uniq, topk, n, k; } ppc = { NU, TK, D_FF, D_MODEL };
         Buf g2[6] = { x2, w0, w1, unb, sib, h2 };
-        run(dir, "moe_ptq_gate_up_m2.spv", g2, 6, &ppc, sizeof ppc, (D_FF + 1) / 2, NU);
+        run(dir, "moe_ptq_gate_up_m2.spv", g2, 6, &ppc, sizeof ppc, (D_FF + 3) / 4, NU);
         static double h2_ref[2 * TK * D_FF], hr2_ref[2 * TK * D_FF], y2_ref[2 * TK * D_MODEL];
         const float * xg = x2.p;
         for (int u = 0; u < NU; ++u) {
@@ -449,7 +449,7 @@ int main(int argc, char ** argv) {
         cmp("pair rot_mid", hr2_ref, hr2.p, 2 * TK * D_FF, 1e-6);
         ppc = (typeof(ppc)) { NU, TK, D_MODEL, D_FF };
         Buf d2[6] = { hr2, w0, w1, unb, sib, y2 };
-        run(dir, "moe_ptq_down_m2.spv", d2, 6, &ppc, sizeof ppc, D_MODEL / 2, NU);
+        run(dir, "moe_ptq_down_m2.spv", d2, 6, &ppc, sizeof ppc, (D_MODEL + 7) / 8, NU);
         const float * hg = hr2.p;
         for (int u = 0; u < NU; ++u) {
             int e = (int) ue[u];
@@ -479,10 +479,10 @@ int main(int argc, char ** argv) {
             int reps = atoi(bench2);
             if (reps < 1) reps = 100;
             ppc = (typeof(ppc)) { NU, TK, D_FF, D_MODEL };
-            double t = run_reps(dir, "moe_ptq_gate_up_m2.spv", g2, 6, &ppc, sizeof ppc, (D_FF + 1) / 2, NU, reps);
+            double t = run_reps(dir, "moe_ptq_gate_up_m2.spv", g2, 6, &ppc, sizeof ppc, (D_FF + 3) / 4, NU, reps);
             printf("bench pair gate_up, %d experts %8.1f us\n", NU, t);
             ppc = (typeof(ppc)) { NU, TK, D_MODEL, D_FF };
-            t = run_reps(dir, "moe_ptq_down_m2.spv", d2, 6, &ppc, sizeof ppc, D_MODEL / 2, NU, reps);
+            t = run_reps(dir, "moe_ptq_down_m2.spv", d2, 6, &ppc, sizeof ppc, (D_MODEL + 7) / 8, NU, reps);
             printf("bench pair down, %d experts    %8.1f us\n", NU, t);
         }
     }

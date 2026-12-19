@@ -4,10 +4,10 @@
 // Ternary-plane cached MoE down_proj for a token pair: YS[row][c] = down_c . hr[row] for row s0 (position 0) and
 // topk + s1 (position 1) of each unique expert, one weight read for both. X: rotated SiLU products, FP32
 // [2*topk][k]. UNION and SINFO as moe_ptq_gate_up_m2. BF16 out, the layout moe_combine_shared_m2 reads.
-// Dispatch: (ceil(n / 2), n_uniq, 1) with 64 threads; each 32-lane half takes one row.
+// Dispatch: (ceil(n / 8), n_uniq, 1) with 64 threads; each 32-lane half takes four rows.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
-layout(set = 0, binding = 0) readonly buffer XBuf { float X[]; };
+layout(set = 0, binding = 0) readonly buffer XBuf { vec4 X4[]; };
 layout(set = 0, binding = 1) readonly buffer WBuf0 { uint W0[]; };
 layout(set = 0, binding = 2) readonly buffer WBuf1 { uint W1[]; };
 layout(set = 0, binding = 3) readonly buffer UnionBuf { uvec4 UNION[]; };
@@ -18,39 +18,48 @@ layout(push_constant) uniform PC {
     uint n_uniq;
     uint topk;
     uint n;  // d_model
-    uint k;  // d_ff
+    uint k;  // d_ff (at most 2048)
 } pc;
 
 bool g_hi;
 uint W(uint i) { return g_hi ? W1[i] : W0[i]; }
-float XS(uint i) { return X[i]; }
+vec4 XV(uint i) { return X4[i]; }
 
-#include "ts_common.glsl"
+#include "ts_m2_common.glsl"
 
 void main() {
-    uint nb = pc.k >> 7u;
-    uint lane = gl_LocalInvocationID.x & 31u;
-    uint c = gl_WorkGroupID.x * 2u + (gl_LocalInvocationID.x >> 5u);
+    uint t = gl_LocalInvocationID.x;
     uint u = gl_WorkGroupID.y;
     if (u >= pc.n_uniq) return;
     uvec4 ent = UNION[u];
     bool has0 = ent.y != 0xffffffffu;
     bool has1 = ent.z != 0xffffffffu;
+    uint r0 = ent.y, r1 = pc.topk + ent.z;
     uint info = SINFO[ent.x];
     g_hi = (info & 0x80000000u) != 0u;
     uint planes = ((info >> 30u) & 1u) + 1u;
+    uint nb = pc.k >> 7u;
     // gate_up rows: 2 * d_ff rows of d_model weights; down rows follow.
     uint base = (info & 0x3fffffffu) + 2u * pc.k * (pc.n >> 7u) * 7u * planes;
-    bool live = c < pc.n;
-    uint cc = live ? c : 0u;
-    uint r0 = ent.y, r1 = pc.topk + ent.z;
-    uint xb = has1 ? r1 * pc.k : 0u;
-    uint xa = has0 ? r0 * pc.k : xb;
-    vec2 y = row_dot2(base + cc * nb * 7u * planes, nb, planes, lane, xa, xb);
-    y.x = xor_reduce32(y.x);
-    y.y = xor_reduce32(y.y);
-    if (live && lane == 0u) {
-        if (has0) YS[r0 * pc.n + c] = to_bf16(y.x);
-        if (has1) YS[r1 * pc.n + c] = to_bf16(y.y);
+    uint lane = t & 31u;
+    uint c0 = (gl_WorkGroupID.x * 2u + (t >> 5u)) * 4u;
+    if (c0 >= pc.n) return;
+    uvec4 cs = min(uvec4(c0, c0 + 1u, c0 + 2u, c0 + 3u), uvec4(pc.n - 1u));
+    uint xb4 = has1 ? (r1 * pc.k) >> 2u : 0u;
+    uint xa4 = has0 ? (r0 * pc.k) >> 2u : xb4;
+    LaneMap m = lane_map(lane);
+    uint row_words = nb * 7u * planes;
+    vec4 ra, rb;
+    rows4_dot2(uvec4(base) + cs * row_words, nb, planes, m, lane, xa4, xb4, ra, rb);
+    for (uint q = 0u; q < 4u; ++q) {
+        ra[q] = xor_reduce32(ra[q]);
+        rb[q] = xor_reduce32(rb[q]);
+    }
+    if (lane == 0u) {
+        for (uint q = 0u; q < 4u; ++q) {
+            if (c0 + q >= pc.n) break;
+            if (has0) YS[r0 * pc.n + c0 + q] = to_bf16(ra[q]);
+            if (has1) YS[r1 * pc.n + c0 + q] = to_bf16(rb[q]);
+        }
     }
 }
