@@ -8,6 +8,22 @@ const perf = @import("perf_runtime.zig");
 threadlocal var tls_anchor: u8 align(64) = 0;
 var stopped = std.atomic.Value(bool).init(false);
 var cached_engine: ?*engine_mod.VkQwen4Engine = null;
+var cached_load_sig: u64 = 0;
+
+/// Load-time settings the cached-engine check below does not otherwise compare: the expert pack, the Heretic
+/// edit and the expert count. A change in any of them needs a fresh engine (e.g. a settings toggle in the app).
+fn loadSig() u64 {
+    const names = [_][*:0]const u8{ "TF_VK_TS_PACK", "TF_VK_HERETIC_EDIT", "TF_VK_HERETIC_EXPERTS_ONLY", "TF_VK_HERETIC_SCALE", "TF_VK_TOPK", "TF_VK_TOPK_NORM_K", "TRITSPEED_TOPK_NORM_K" };
+    var h = std.hash.Wyhash.init(0x7f5c);
+    for (names) |n| {
+        if (std.c.getenv(n)) |v| {
+            h.update(&[_]u8{1});
+            h.update(std.mem.span(v));
+        } else h.update(&[_]u8{0});
+        h.update(&[_]u8{0xff});
+    }
+    return h.final();
+}
 var live_stats: perf.LiveStats = .{};
 
 const Callback = *const fn (?*anyopaque, [*]const u8, usize) callconv(.c) void;
@@ -151,6 +167,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
     const want_cache_mb: ?usize = engine_mod.envCacheMb();
     const want_mtp_allowed: bool = engine_mod.envMtpAllowed();
     const want_pin_pct: u32 = engine_mod.envPinPct();
+    const want_load_sig: u64 = loadSig();
     const t_load0 = nowNs();
     const eng = blk: {
         if (cached_engine) |existing| {
@@ -161,7 +178,8 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
                 existing.want_prefill_chunk == want_chunk and
                 existing.want_cache_mb == want_cache_mb and
                 existing.want_mtp_allowed == want_mtp_allowed and
-                existing.want_pin_pct == want_pin_pct)
+                existing.want_pin_pct == want_pin_pct and
+                cached_load_sig == want_load_sig)
             {
                 break :blk existing;
             }
@@ -170,6 +188,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
         }
         const created = try engine_mod.VkQwen4Engine.open(a, io, model, want_max_ctx);
         cached_engine = created;
+        cached_load_sig = want_load_sig;
         break :blk created;
     };
     const t_loaded = nowNs();
