@@ -214,10 +214,20 @@ static uint16_t f32_to_f16(float x) {
 }
 
 // A random ts_ptq1_0 block: valid base-3 bytes (< 243, the last two < 81) and a scale in [0.002, 0.02).
+// Random plane packed as llama.cpp packs ternary bytes: q = base-3 number of the byte's trits (4-trit bytes
+// shifted up one digit, q * 3), stored as ceil(q * 256 / 243), so bytes span the real range 0..255.
+// Scales are random in sign and size, with an occasional zero.
 static void rand_plane(uint8_t * b) {
-    for (int i = 0; i < 24; ++i) b[i] = (uint8_t) (krnd() % 243);
-    for (int i = 24; i < 26; ++i) b[i] = (uint8_t) (krnd() % 81);
-    uint16_t d = f32_to_f16(0.002f + 0.018f * (float) (krnd() % 10000) / 10000.0f);
+    for (int i = 0; i < 26; ++i) {
+        uint32_t q = krnd() % (i < 24 ? 243u : 81u);
+        if (i >= 24) q *= 3u;
+        b[i] = (uint8_t) ((q * 256u + 242u) / 243u);
+    }
+    float v = 0.002f + 0.018f * (float) (krnd() % 10000) / 10000.0f;
+    uint32_t r = krnd() % 16u;
+    if (r == 0) v = 0.0f;
+    else if (r < 8) v = -v;
+    uint16_t d = f32_to_f16(v);
     memcpy(b + 26, &d, 2);
 }
 

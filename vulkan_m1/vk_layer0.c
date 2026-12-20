@@ -8,7 +8,7 @@
 
 #define MAX_BUFS 4096
 #define MAX_SETS 8192
-#define MAX_PIPES 64
+#define MAX_PIPES 128
 #define MAX_SLABS 64
 #define SLAB_BYTES (256ull * 1024ull * 1024ull)
 
@@ -430,13 +430,15 @@ int tf_vk_l0_begin(void *opaque) {
     VkCtx *c = (VkCtx *)opaque;
     if (!c) return -1;
     c->cur_cmd = c->cmd;
-    c->n_disp = 0;
     if (vkResetCommandBuffer(c->cur_cmd, 0) != VK_SUCCESS) return -1;
     VkCommandBufferBeginInfo bi = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
     };
     if (vkBeginCommandBuffer(c->cur_cmd, &bi) != VK_SUCCESS) return -1;
+    // A fresh recording: forget any earlier failed auto flush (its error was reported by the next submit).
+    c->n_disp = 0;
+    c->auto_flush_failed = 0;
     VkMemoryBarrier mb = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_HOST_WRITE_BIT,
@@ -501,6 +503,8 @@ void tf_vk_l0_dispatch_nb(void *opaque, uint32_t pipe_id, int32_t set_id,
                           const void *pc, uint32_t pc_bytes,
                           uint32_t gx, uint32_t gy, uint32_t gz) {
     VkCtx *c = (VkCtx *)opaque;
+    // After a failed auto flush the command buffer is not recording: record nothing until the next begin.
+    if (!c || c->auto_flush_failed) return;
     uint32_t lim = auto_flush_limit();
     if (lim && c->cur_cmd == c->cmd && ++c->n_disp > lim) {
         if (tf_vk_l0_submit_wait(opaque) != 0 || tf_vk_l0_begin(opaque) != 0) {
@@ -528,6 +532,7 @@ void tf_vk_l0_dispatch_nb(void *opaque, uint32_t pipe_id, int32_t set_id,
 
 void tf_vk_l0_barrier(void *opaque) {
     VkCtx *c = (VkCtx *)opaque;
+    if (!c || c->auto_flush_failed) return;
     VkMemoryBarrier mb = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
@@ -583,11 +588,13 @@ int tf_vk_l0_submit_wait(void *opaque) {
 
 void tf_vk_l0_ts_reset(void *opaque, uint32_t count) {
     VkCtx *c = (VkCtx *)opaque;
+    if (c && c->auto_flush_failed) return;
     if (c && c->qpool) vkCmdResetQueryPool(c->cur_cmd, c->qpool, 0, count);
 }
 
 void tf_vk_l0_ts(void *opaque, uint32_t idx) {
     VkCtx *c = (VkCtx *)opaque;
+    if (c && c->auto_flush_failed) return;
     if (c && c->qpool) vkCmdWriteTimestamp(c->cur_cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, c->qpool, idx);
 }
 

@@ -93,6 +93,9 @@ const c = struct {
     pub extern "c" fn tf_vk_l0_submit_wait(ctx: *anyopaque) c_int;
     pub extern "c" fn tf_vk_l0_submit_async(ctx: *anyopaque) c_int;
     pub extern "c" fn tf_vk_l0_wait(ctx: *anyopaque) c_int;
+    pub extern "c" fn tf_vk_l0_ts_reset(ctx: *anyopaque, count: u32) void;
+    pub extern "c" fn tf_vk_l0_ts(ctx: *anyopaque, idx: u32) void;
+    pub extern "c" fn tf_vk_l0_ts_read(ctx: *anyopaque, count: u32, out_ms: [*]f64) c_int;
     pub extern "c" fn tf_vk_thermal_status() c_int;
     pub extern "c" fn tf_hmx_init() c_int;
     pub extern "c" fn tf_hmx_ready() c_int;
@@ -393,13 +396,15 @@ fn openTsPack(a: std.mem.Allocator, d_model: u32, d_ff: u32, n_exp: u32) !?TsPac
         std.debug.print("VK_TS_PACK open failed: {s}\n", .{std.mem.span(ep)});
         return error.TsPackOpen;
     }
+    errdefer _ = std.c.close(fd);
     const fsz_raw = std.c.lseek(fd, 0, std.c.SEEK.END);
     if (fsz_raw <= 0) return error.TsPackOpen;
     var hb: [ts_pack.header_bytes]u8 = undefined;
     if (!preadAll(fd, &hb, 0)) return error.TsPackOpen;
     const h = try ts_pack.parseHeader(&hb, @intCast(fsz_raw));
-    if (h.d_model != d_model or h.d_ff != d_ff or h.n_experts != n_exp or h.n_layers < 40 or h.n_layers > 41) {
-        std.debug.print("VK_TS_PACK shape mismatch: {d}x{d}x{d} layers {d}\n", .{ h.d_model, h.d_ff, h.n_experts, h.n_layers });
+    if (h.d_model != d_model or h.d_ff != d_ff or h.n_experts != n_exp or h.n_layers != 41) {
+        // 41 layers: the 40 body layers and the draft head's layer 40, which the ternary path always runs.
+        std.debug.print("VK_TS_PACK shape mismatch: {d}x{d}x{d} layers {d} (want 41 incl. the draft head)\n", .{ h.d_model, h.d_ff, h.n_experts, h.n_layers });
         return error.TsPackShape;
     }
     const idx = try a.alloc(u8, @intCast(h.index_bytes));
@@ -407,6 +412,7 @@ fn openTsPack(a: std.mem.Allocator, d_model: u32, d_ff: u32, n_exp: u32) !?TsPac
     if (!preadAll(fd, idx, h.index_off)) return error.TsPackOpen;
     const n: usize = @as(usize, h.n_layers) * h.n_experts;
     const ents = try a.alloc(TsEnt, 41 * 256);
+    errdefer a.free(ents);
     @memset(ents, .{ .off = 0, .gu = 0, .dn = 0, .two = false });
     var rec_max: usize = 0;
     var part_max: usize = 0;
@@ -424,12 +430,14 @@ fn openTsPack(a: std.mem.Allocator, d_model: u32, d_ff: u32, n_exp: u32) !?TsPac
         part_max = @max(part_max, @max(e.gate_up_bytes, e.down_bytes));
     }
     const signs_in = try a.alloc(i8, d_model);
+    errdefer a.free(signs_in);
     const signs_mid = try a.alloc(i8, d_ff);
+    errdefer a.free(signs_mid);
     @memset(signs_in, 1);
     @memset(signs_mid, 1);
     const rin: u32 = if (h.rot_in_dim == 0) 0 else h.rot_in_dim;
     const rmid: u32 = if (h.rot_mid_dim == 0) 0 else h.rot_mid_dim;
-    if (rin == 0 or rmid == 0 or rin > 2048 or rmid > 2048 or d_model % rin != 0 or d_ff % rmid != 0) return error.TsPackRotation;
+    if (rin == 0 or rmid == 0 or rin > 2048 or rmid > 2048 or !std.math.isPowerOfTwo(rin) or !std.math.isPowerOfTwo(rmid) or d_model % rin != 0 or d_ff % rmid != 0) return error.TsPackRotation;
     if (h.rot_in_off != 0 and !preadAll(fd, @ptrCast(signs_in[0..rin]), h.rot_in_off)) return error.TsPackOpen;
     if (h.rot_mid_off != 0 and !preadAll(fd, @ptrCast(signs_mid[0..rmid]), h.rot_mid_off)) return error.TsPackOpen;
     const dfd = openDirect(ep);
@@ -2013,6 +2021,15 @@ const StepTiming = struct {
     prefetch_ns: u64 = 0,
     loads: u64 = 0,
     misses: u64 = 0,
+    // TF_VK_GPU_PROF=1: GPU timestamps per layer command buffer (ms summed over the layers of a step).
+    gp_up: f64 = 0,
+    gp_moe: f64 = 0,
+    gp_front: f64 = 0,
+    gp_pre: f64 = 0,
+    gp_attn: f64 = 0,
+    gp_mlpmix: f64 = 0,
+    gp_router: f64 = 0,
+    gp_steps: u64 = 0,
     fn report(t: *StepTiming) void {
         const n: f64 = @floatFromInt(t.steps);
         const ms = struct {
@@ -2028,10 +2045,25 @@ const StepTiming = struct {
             @as(f64, @floatFromInt(t.misses)) / n,
             @as(f64, @floatFromInt(t.loads -| t.misses)) / n,
         });
+        if (t.gp_steps > 0) {
+            const g: f64 = @floatFromInt(t.gp_steps);
+            std.debug.print("VK_GPU_PROF steps={d} per_step_ms gpu_busy={d:.1} moe_up={d:.1} moe_down_combine={d:.1} front_attn_router={d:.1}\n", .{
+                t.gp_steps, (t.gp_moe + t.gp_front) / g, t.gp_up / g, (t.gp_moe - t.gp_up) / g, t.gp_front / g,
+            });
+            std.debug.print("VK_GPU_PROF_FRONT per_step_ms pre_mix={d:.1} attention={d:.1} mlp_mix={d:.1} router_topk={d:.1}\n", .{ t.gp_pre / g, t.gp_attn / g, t.gp_mlpmix / g, t.gp_router / g });
+        }
     }
 };
 var step_timing: StepTiming = .{};
 var step_timing_on: i8 = -1;
+var gpu_prof_on: i8 = -1;
+fn gpuProfOn() bool {
+    if (gpu_prof_on < 0) {
+        const v = std.c.getenv("TF_VK_GPU_PROF");
+        gpu_prof_on = if (v != null and v.?[0] == '1') 1 else 0;
+    }
+    return gpu_prof_on == 1;
+}
 fn stepTimingOn() bool {
     if (step_timing_on < 0) step_timing_on = if (std.c.getenv("TF_VK_STEP_TIMING") != null) 1 else 0;
     return step_timing_on == 1;
@@ -2379,6 +2411,7 @@ pub const VkQwen4Engine = struct {
     b_ts_xr: VkBuf = undefined,
     b_ts_moe_ys: VkBuf = undefined,
     ts_check_left: u32 = 0,
+    gp_front_armed: bool = false,
     ts_signs_mid: []i8 = &.{},
     s_combine: i32,
     s_wb: i32,
@@ -3591,6 +3624,7 @@ pub const VkQwen4Engine = struct {
             c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_SHARED_GUA, ls.s_sh_gua_t1, &pc_sg, @sizeOf(PcShGua), (eng.MI + 7) / 8, 1, 1);
         }
         c.tf_vk_l0_barrier(eng.vk);
+        if (gpuProfOn()) c.tf_vk_l0_ts(eng.vk, 1);
         if (eng.ts_on) {
             eng.tsRecordDown(n_uniq, 2);
         } else {
@@ -3920,6 +3954,9 @@ pub const VkQwen4Engine = struct {
             c.tf_vk_l0_barrier(vk);
         }
 
+        // Only inside stepPair's per-layer buffers, whose pool was reset in the same buffer (gp_front_armed).
+        const gp = eng.gp_front_armed;
+        if (gp) c.tf_vk_l0_ts(vk, 4);
         if (ls.is_linear) {
             const pc_qkv: PcQ8M2 = .{ .n = eng.CH, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.PW_STRIDE };
             c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv_m2, ls.s_qkv, &pc_qkv, @sizeOf(PcQ8M2), (eng.CH + 15) / 16, 1, 1);
@@ -3959,6 +3996,7 @@ pub const VkQwen4Engine = struct {
             c.tf_vk_l0_dispatch(vk, eng.p_gemv_m2, ls.s_wout, &pc_wo, @sizeOf(PcQ8M2), (eng.D + 15) / 16, 1, 1);
         }
 
+        if (gp) c.tf_vk_l0_ts(vk, 5);
         const pc_mn: PcWbNormM2 = .{ .hidden = eng.D, .streams = eng.S, .do_wb = 1, .round_hf = 1, .eps = eng.mc.eps, .inj_stride = INJ_STRIDE_B / 2 };
         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_HC_WB_NORM_M2, ls.s_mlp_wbnorm, &pc_mn, @sizeOf(PcWbNormM2), eng.S, 2, 1);
         const pc_md: PcQ8M2 = .{ .n = eng.LR, .k = eng.W, .out_off = 0, .act = 1, .streams = eng.S, .y_stride = eng.LR };
@@ -3974,6 +4012,7 @@ pub const VkQwen4Engine = struct {
             c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_HC_UP_MIX, ls.s_mlp_up_t1, &pc_mu, @sizeOf(PcUpMix), (eng.D + 3) / 4, 1, 1);
             c.tf_vk_l0_barrier(vk);
         }
+        if (gp) c.tf_vk_l0_ts(vk, 6);
         const pc_rl_m2: PcRouterLogitsM2 = .{ .k = eng.D, .experts = eng.NE, .out_stride = RLOG_STRIDE_B / 4 };
         const r_wg: u32 = (eng.NE + 2) / 2;
         c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_ROUTER_LOGITS_M2, ls.s_router_logits, &pc_rl_m2, @sizeOf(PcRouterLogitsM2), r_wg, 1, 1);
@@ -4056,10 +4095,18 @@ pub const VkQwen4Engine = struct {
             if (st_on) step_timing.demand_ns += st_d1 - st_d0;
 
             if (c.tf_vk_l0_begin(eng.vk) != 0) return error.VkBeginFailed;
+            const gp = st_on and gpuProfOn();
+            if (gp) {
+                c.tf_vk_l0_ts_reset(eng.vk, 8);
+                c.tf_vk_l0_ts(eng.vk, 0);
+            }
             eng.recordMoeM2(ls, n_uniq);
+            if (gp) c.tf_vk_l0_ts(eng.vk, 2);
 
             if (L + 1 < eng.mc.layers) {
+                eng.gp_front_armed = gp;
                 eng.recordFrontM2(eng.layers[L + 1]);
+                eng.gp_front_armed = false;
             } else if (want_logits) {
                 const pc_fn: PcWbNormM2 = .{ .hidden = eng.D, .streams = eng.S, .do_wb = 0, .round_hf = 1, .eps = eng.mc.eps, .inj_stride = INJ_STRIDE_B / 2 };
                 c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_HC_WB_NORM_M2, eng.s_final_norm, &pc_fn, @sizeOf(PcWbNormM2), eng.S, 2, 1);
@@ -4093,6 +4140,7 @@ pub const VkQwen4Engine = struct {
                 c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_ARGMAX_P2, eng.s_argmax_p2, &pc_am, 0, 1, 1, 1);
                 c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_ARGMAX_P2, eng.s_argmax_p2_t1, &pc_am, 0, 1, 1, 1);
             }
+            if (gp) c.tf_vk_l0_ts(eng.vk, 3);
             const st_s0: u64 = if (st_on) nowNs() else 0;
             if (st_on) step_timing.record_ns += st_s0 - st_d1;
             if (do_pf_l) {
@@ -4116,6 +4164,22 @@ pub const VkQwen4Engine = struct {
             if (st_on) {
                 step_timing.gpu_ns += nowNs() - st_s0;
                 step_timing.submits += 1;
+            }
+            if (gp) {
+                var tms: [8]f64 = undefined;
+                const nq: u32 = if (L + 1 < eng.mc.layers) 7 else 4;
+                if (c.tf_vk_l0_ts_read(eng.vk, nq, &tms) == 0) {
+                    step_timing.gp_up += tms[1];
+                    step_timing.gp_moe += tms[2];
+                    step_timing.gp_front += tms[3] - tms[2];
+                    if (nq == 7) {
+                        step_timing.gp_pre += tms[4] - tms[2];
+                        step_timing.gp_attn += tms[5] - tms[4];
+                        step_timing.gp_mlpmix += tms[6] - tms[5];
+                        step_timing.gp_router += tms[3] - tms[6];
+                    }
+                    if (L == 0) step_timing.gp_steps += 1;
+                }
             }
             if (eng.ts_check_left > 0 and (L == 0 or L == 20 or L == 39)) eng.tsCheckLayer(L, n_uniq);
         }

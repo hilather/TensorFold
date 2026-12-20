@@ -50,11 +50,14 @@ void main() {
     LaneMap m = lane_map(lane);
     uint row_words = nb * 7u * planes;
     vec4 ra, rb;
-    rows4_dot2(uvec4(base) + cs * row_words, nb, planes, m, lane, xa4, xb4, ra, rb);
+    rows4_dot(uvec4(base) + cs * row_words, nb, planes, has0 && has1, m, lane, xa4, xb4, ra, rb);
+    bool two = has0 && has1;
     for (uint q = 0u; q < 4u; ++q) {
         ra[q] = xor_reduce32(ra[q]);
-        rb[q] = xor_reduce32(rb[q]);
+        if (two) rb[q] = xor_reduce32(rb[q]);
     }
+    // One position: its input was read as input a (xa4 = xb4 when only position 1 uses the expert).
+    if (!two) rb = ra;
     if (lane == 0u) {
         for (uint q = 0u; q < 4u; ++q) {
             if (c0 + q >= pc.n) break;
