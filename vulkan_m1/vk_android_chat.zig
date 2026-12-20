@@ -137,6 +137,9 @@ fn generateMessagesEntry(model: [*:0]const u8, messages: [*]const u8, len: usize
 }
 
 fn generateEntry(model: [*:0]const u8, prompt: []const u8, spans: []const template.Span, thinking_enabled: bool, callback: Callback, ctx: ?*anyopaque, silent_on_vk_fail: bool) c_int {
+    // Clear the previous reply's stats so pollers never show its numbers while this one loads.
+    prompt_total = 0;
+    live_stats.store(.{ .pace_tps = perf.getGlobalPace() });
     const tls: *volatile u8 = &tls_anchor;
     tls.* = 1;
     stopped.store(false, .release);
@@ -350,6 +353,11 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
             const n = @min(chunk_max, body_end - ck_i);
             try eng.prefillChunk(ids[ck_i .. ck_i + n], ids[ck_i + n]);
             ck_i += n;
+            // Prompt progress for the app's "Reading the file: X of N tokens" line, once per chunk.
+            var ps = live_stats.load();
+            ps.prompt_tokens_done = @intCast(ck_i);
+            ps.prompt_tokens_total = prompt_total;
+            live_stats.store(ps);
         }
         chunked_tokens = body;
     }
