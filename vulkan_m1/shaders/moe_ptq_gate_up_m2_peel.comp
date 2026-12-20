@@ -1,0 +1,109 @@
+#version 450
+#include "common.glsl"
+
+// Ternary-plane cached MoE gate_proj + up_proj + FP16 low-rank peel sidecar epilogue + SiLU (1 or 2 positions).
+// Identical to moe_ptq_gate_up_m2.comp, adding B_gate[eid, c] * Z_g and B_up[eid, c] * Z_u before tf_silu(g) * u.
+// Dispatch: (ceil(n / 4), n_uniq, 1) with 64 threads; each 32-lane half takes two columns.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly  buffer XBuf     { vec4     X4[];    };
+layout(set = 0, binding = 1) readonly  buffer WBuf0    { uint     W0[];    };
+layout(set = 0, binding = 2) readonly  buffer WBuf1    { uint     W1[];    };
+layout(set = 0, binding = 3) readonly  buffer UnionBuf { uvec4    UNION[]; };
+layout(set = 0, binding = 4) readonly  buffer SInfoBuf { uint     SINFO[]; };
+layout(set = 0, binding = 5) writeonly buffer OutBuf   { float    H[];     };
+layout(set = 0, binding = 6) readonly  buffer PeelBBuf { uint16_t PB[];    };
+layout(set = 0, binding = 7) readonly  buffer PeelZBuf { float    PZ[];    };
+
+layout(push_constant) uniform PC {
+    uint n_uniq;
+    uint topk;
+    uint n;      // d_ff
+    uint k;      // d_model (at most 2048)
+    uint rank;   // r
+    uint e_lr;   // experts stored in PB
+    uint gb_off; // uint16_t offset of gate_B [e_lr, n, r]
+    uint ub_off; // uint16_t offset of up_B   [e_lr, n, r]
+} pc;
+
+bool g_hi;
+uint W(uint i) { return g_hi ? W1[i] : W0[i]; }
+vec4 XV(uint i) { return X4[i]; }
+
+#include "ts_m2_common.glsl"
+
+float f16(uint16_t bits) {
+    return unpackHalf2x16(uint(bits)).x;
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint u = gl_WorkGroupID.y;
+    if (u >= pc.n_uniq) return;
+    uvec4 ent = UNION[u];
+    bool has0 = ent.y != 0xffffffffu;
+    bool has1 = ent.z != 0xffffffffu;
+    uint eid  = ent.w;
+    uint info = SINFO[ent.x];
+    g_hi = (info & 0x80000000u) != 0u;
+    uint planes = ((info >> 30u) & 1u) + 1u;
+    uint base = info & 0x3fffffffu;
+    uint nb = pc.k >> 7u;
+    uint lane = t & 31u;
+    uint c0 = (gl_WorkGroupID.x * 2u + (t >> 5u)) * 2u;
+    if (c0 >= pc.n) return;
+    uint c1 = min(c0 + 1u, pc.n - 1u);
+    uint xb4 = has1 ? (pc.k >> 2u) : 0u;
+    uint xa4 = has0 ? 0u : xb4;
+    LaneMap m = lane_map(lane);
+    uint row_words = nb * 7u * planes;
+    vec4 ra, rb;
+    rows4_dot(uvec4(base) + uvec4(c0, c1, pc.n + c0, pc.n + c1) * row_words, nb, planes, has0 && has1, m, lane, xa4, xb4, ra, rb);
+    bool two = has0 && has1;
+    for (uint q = 0u; q < 4u; ++q) {
+        ra[q] = xor_reduce32(ra[q]);
+        if (two) rb[q] = xor_reduce32(rb[q]);
+    }
+    if (!two) rb = ra;
+    if (lane == 0u) {
+        if (eid < pc.e_lr && pc.rank > 0u) {
+            uint r = pc.rank;
+            uint bg0 = pc.gb_off + (eid * pc.n + c0) * r;
+            uint bg1 = pc.gb_off + (eid * pc.n + c1) * r;
+            uint bu0 = pc.ub_off + (eid * pc.n + c0) * r;
+            uint bu1 = pc.ub_off + (eid * pc.n + c1) * r;
+            uint z0_off = (u * 2u + 0u) * (2u * r);
+            uint z1_off = (u * 2u + 1u) * (2u * r);
+            for (uint j = 0u; j < r; ++j) {
+                float bg0j = f16(PB[bg0 + j]);
+                float bg1j = f16(PB[bg1 + j]);
+                float bu0j = f16(PB[bu0 + j]);
+                float bu1j = f16(PB[bu1 + j]);
+                if (has0) {
+                    float zg0 = PZ[z0_off + j];
+                    float zu0 = PZ[z0_off + r + j];
+                    ra.x = fma(bg0j, zg0, ra.x);
+                    ra.y = fma(bg1j, zg0, ra.y);
+                    ra.z = fma(bu0j, zu0, ra.z);
+                    ra.w = fma(bu1j, zu0, ra.w);
+                }
+                if (has1) {
+                    float zg1 = PZ[z1_off + j];
+                    float zu1 = PZ[z1_off + r + j];
+                    rb.x = fma(bg0j, zg1, rb.x);
+                    rb.y = fma(bg1j, zg1, rb.y);
+                    rb.z = fma(bu0j, zu1, rb.z);
+                    rb.w = fma(bu1j, zu1, rb.w);
+                }
+            }
+        }
+        if (has0) {
+            H[ent.y * pc.n + c0] = tf_silu(ra.x) * ra.z;
+            if (c0 + 1u < pc.n) H[ent.y * pc.n + c1] = tf_silu(ra.y) * ra.w;
+        }
+        if (has1) {
+            H[(pc.topk + ent.z) * pc.n + c0] = tf_silu(rb.x) * rb.z;
+            if (c0 + 1u < pc.n) H[(pc.topk + ent.z) * pc.n + c1] = tf_silu(rb.y) * rb.w;
+        }
+    }
+}

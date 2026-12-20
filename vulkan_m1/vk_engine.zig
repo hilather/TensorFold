@@ -8,6 +8,7 @@ const ngram = @import("hybrid_ngram");
 const ple_decode = @import("ple_decode.zig");
 const ts_pack = @import("ts_pack.zig");
 const heretic = @import("heretic_edit.zig");
+const peel = @import("peel_sidecar.zig");
 pub const dry = @import("dry.zig");
 pub const perf_runtime = @import("perf_runtime.zig");
 
@@ -77,6 +78,9 @@ const c = struct {
     pub const VK_PIPE_HERETIC_ATTN_PROJ: u32 = 62;
     pub const VK_PIPE_HERETIC_MOE_COMBINE: u32 = 63;
     pub const VK_PIPE_HERETIC_COL_SCALE: u32 = 64;
+    pub const VK_PIPE_TS_PEEL_PROJ_A: u32 = 65;
+    pub const VK_PIPE_TS_GATE_UP_M2_PEEL: u32 = 66;
+    pub const VK_PIPE_TS_DOWN_M2_PEEL: u32 = 67;
 
     pub const TfVkSpv = extern struct {
         words: [*]const u32,
@@ -182,6 +186,9 @@ const spv_ts_down_m2 align(4) = @embedFile("shaders/spv/moe_ptq_down_m2.spv").*;
 const spv_heretic_attn_proj align(4) = @embedFile("shaders/spv/heretic_attn_proj.spv").*;
 const spv_heretic_moe_combine align(4) = @embedFile("shaders/spv/heretic_moe_combine.spv").*;
 const spv_heretic_col_scale align(4) = @embedFile("shaders/spv/heretic_col_scale.spv").*;
+const spv_ts_peel_proj_a align(4) = @embedFile("shaders/spv/ts_peel_proj_a.spv").*;
+const spv_ts_gate_up_m2_peel align(4) = @embedFile("shaders/spv/moe_ptq_gate_up_m2_peel.spv").*;
+const spv_ts_down_m2_peel align(4) = @embedFile("shaders/spv/moe_ptq_down_m2_peel.spv").*;
 
 fn spv(bytes: anytype, bindings: u32, pc_bytes: u32) c.TfVkSpv {
     return .{ .words = @ptrCast(@alignCast(bytes)), .byte_len = bytes.len, .binding_count = bindings, .pc_bytes = pc_bytes };
@@ -1646,7 +1653,7 @@ const ExpertCache = struct {
             umap[i * 4 + 0] = @intCast(pslot);
             umap[i * 4 + 1] = uniq_s0[i];
             umap[i * 4 + 2] = uniq_s1[i];
-            umap[i * 4 + 3] = 0;
+            umap[i * 4 + 3] = @intCast(eid);
             if (ec.evict_lfu) ec.heat[key] +|= (1 << 16);
             ec.heat_total[key] +|= 1;
         }
@@ -2315,6 +2322,14 @@ const HereticState = struct {
     s_moe_act_col: i32 = -1,
 };
 
+const PeelState = struct {
+    pack: peel.PeelPack,
+    s_proj_a_gu: i32 = -1,
+    s_proj_a_dn: i32 = -1,
+    s_gu_peel: i32 = -1,
+    s_dn_peel: i32 = -1,
+};
+
 pub fn envCacheMb() ?usize {
     if (std.c.getenv("TF_VK_CACHE_MB")) |env| {
         if (std.fmt.parseInt(usize, std.mem.span(env), 10)) |v| return @max(@as(usize, 256), @min(v, 4608)) else |_| {}
@@ -2473,6 +2488,7 @@ pub const VkQwen4Engine = struct {
     gp_front_armed: bool = false,
     ts_signs_mid: []i8 = &.{},
     heretic_state: ?HereticState = null,
+    peel_state: ?PeelState = null,
     s_combine: i32,
     s_wb: i32,
     s_final_norm: i32,
@@ -2584,6 +2600,9 @@ pub const VkQwen4Engine = struct {
             spv(&spv_heretic_attn_proj, 2, 20),
             spv(&spv_heretic_moe_combine, 6, 32),
             spv(&spv_heretic_col_scale, 3, 20),
+            spv(&spv_ts_peel_proj_a, 4, 32),
+            spv(&spv_ts_gate_up_m2_peel, 8, 32),
+            spv(&spv_ts_down_m2_peel, 8, 28),
         };
         const vk = c.tf_vk_l0_open(&pipes, pipes.len) orelse return error.VkOpenFailed;
         errdefer c.tf_vk_l0_close(vk);
@@ -2729,6 +2748,7 @@ pub const VkQwen4Engine = struct {
         var ts_sets: [4]i32 = @splat(-1);
         var ts_bufs: [2]VkBuf = undefined;
         var b_ts_h_id: i32 = -1;
+        var b_ts_hr_id: i32 = -1;
         if (ts_info) |t| {
             ec.ts_on = true;
             ec.ts_fd = t.fd;
@@ -2739,6 +2759,7 @@ pub const VkQwen4Engine = struct {
             const b_ts_h = try VkBuf.alloc(vk, 2 * TK * MI * 4);
             b_ts_h_id = b_ts_h.id;
             const b_ts_hr = try VkBuf.alloc(vk, 2 * TK * MI * 4);
+            b_ts_hr_id = b_ts_hr.id;
             const b_ts_sin = try VkBuf.alloc(vk, D);
             const b_ts_smid = try VkBuf.alloc(vk, MI);
             @memcpy(b_ts_sin.ptr[0..D], @as([]const u8, @ptrCast(t.signs_in)));
@@ -3439,6 +3460,47 @@ pub const VkQwen4Engine = struct {
                 eng.heretic_state = hs;
             }
         }
+        if (eng.ts_on and b_ts_h_id >= 0 and b_ts_hr_id >= 0) {
+            const ppath_opt: ?[]const u8 = if (std.c.getenv("TF_VK_PEEL_SIDECAR")) |ep| blk: {
+                const sp = std.mem.span(ep);
+                break :blk if (sp.len > 0) sp else null;
+            } else null;
+            const auto_path = try std.fs.path.join(a, &.{ dir, "peel_sidecar.bin" });
+            defer a.free(auto_path);
+            const ppack_opt: ?peel.PeelPack = if (ppath_opt) |pp|
+                try peel.loadFile(a, pp)
+            else
+                (peel.loadFile(a, auto_path) catch null);
+            if (ppack_opt) |ppack_val| {
+                var ppack = ppack_val;
+                errdefer ppack.deinit(a);
+                if (ppack.hdr.d_model != D or ppack.hdr.d_ff != MI or ppack.hdr.n_experts != NE) return error.PeelShapeMismatch;
+                if (!ppack.hdr.isRotated()) return error.PeelUnrotatedUnsupported;
+                const b_pa = try VkBuf.alloc(vk, @max(ppack.a_f16.len * 2, 16));
+                if (ppack.a_f16.len > 0) @memcpy(b_pa.asU16()[0..ppack.a_f16.len], ppack.a_f16);
+                const b_pb = try VkBuf.alloc(vk, @max(ppack.b_f16.len * 2, 16));
+                if (ppack.b_f16.len > 0) @memcpy(b_pb.asU16()[0..ppack.b_f16.len], ppack.b_f16);
+                // Scratch Z buffer: up to 16 unique experts * 2 positions * 2 projs * 64 max rank * 4 bytes = 16 KB
+                const b_pz = try VkBuf.alloc(vk, 16 * 2 * 2 * 64 * 4);
+                eng.peel_state = .{
+                    .pack = ppack,
+                    .s_proj_a_gu = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_PEEL_PROJ_A, &[_]i32{ eng.b_ts_xr.id, b_pa.id, eng.ec.b_union.id, b_pz.id }, 4),
+                    .s_proj_a_dn = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_PEEL_PROJ_A, &[_]i32{ b_ts_hr_id, b_pa.id, eng.ec.b_union.id, b_pz.id }, 4),
+                    .s_gu_peel = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_GATE_UP_M2_PEEL, &[_]i32{ eng.b_ts_xr.id, eng.ec.b_w0.id, eng.ec.b_w1.id, eng.ec.b_union.id, eng.ec.b_ts_sinfo.id, b_ts_h_id, b_pb.id, b_pz.id }, 8),
+                    .s_dn_peel = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_DOWN_M2_PEEL, &[_]i32{ b_ts_hr_id, eng.ec.b_w0.id, eng.ec.b_w1.id, eng.ec.b_union.id, eng.ec.b_ts_sinfo.id, eng.b_ts_moe_ys.id, b_pb.id, b_pz.id }, 8),
+                };
+                var n_peel_layers: u32 = 0;
+                for (ppack.layers) |ld| if (ld.rank > 0) {
+                    n_peel_layers += 1;
+                };
+                std.debug.print("VK_PEEL_READY layers={d}/{d} a_mb={d:.1} b_mb={d:.1}\n", .{
+                    n_peel_layers,
+                    ppack.hdr.n_layers,
+                    @as(f64, @floatFromInt(ppack.a_f16.len * 2)) / 1048576.0,
+                    @as(f64, @floatFromInt(ppack.b_f16.len * 2)) / 1048576.0,
+                });
+            }
+        }
         try eng.ec.startWorkers(a, dir, &eng.r);
         eng.initHeatAndPin(a, dir);
         var rss_mb: usize = 0;
@@ -3489,6 +3551,7 @@ pub const VkQwen4Engine = struct {
             eng.a.free(k.n_uniq);
         }
         if (eng.heretic_state) |*hs| hs.pack.deinit(eng.a);
+        if (eng.peel_state) |*ps| ps.pack.deinit(eng.a);
         if (eng.dry_scratch) |ds| eng.a.destroy(ds);
         eng.ec.deinit(eng.a);
         eng.ple_policy.deinit();
@@ -3598,7 +3661,7 @@ pub const VkQwen4Engine = struct {
     fn recordMoe(eng: *VkQwen4Engine, ls: LayerSets) void {
         if (eng.ts_on) {
             eng.tsFillUnionSingle();
-            eng.tsRecordUp(eng.TK, 1);
+            eng.tsRecordUp(ls.layer_idx, eng.TK, 1);
         } else {
             const pc_gus: PcMoeGus = .{ .slots = eng.TK, .n = eng.MI, .k = eng.D, .w_stride = eng.ec.w_stride, .s_stride = eng.ec.s_stride, .up_w_off = eng.ec.gate_w, .up_s_off = eng.ec.gate_s, .half_slots = eng.ec.half_slots };
             c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_MOE_GATE_UP_SILU, eng.s_moe_gus, &pc_gus, @sizeOf(PcMoeGus), (eng.MI + 1) / 2, eng.TK, 1);
@@ -3722,10 +3785,23 @@ pub const VkQwen4Engine = struct {
     // NVFP4 kernels write them. Call tsRecordUp, then the shared-expert work, then tsRecordDown.
     const PcTsRot = extern struct { len: u32, n: u32, inv_sqrt_n: f32 };
     const PcTsM2 = extern struct { n_uniq: u32, topk: u32, n: u32, k: u32 };
-    fn tsRecordUp(eng: *VkQwen4Engine, n_uniq: usize, vectors: u32) void {
+    const PcPeelProjA = extern struct { n_uniq: u32, topk: u32, k: u32, rank: u32, e_lr: u32, mode: u32, a0_off: u32, a1_off: u32 };
+    const PcTsGuPeel = extern struct { n_uniq: u32, topk: u32, n: u32, k: u32, rank: u32, e_lr: u32, gb_off: u32, ub_off: u32 };
+    const PcTsDnPeel = extern struct { n_uniq: u32, topk: u32, n: u32, k: u32, rank: u32, e_lr: u32, db_off: u32 };
+
+    fn tsRecordUp(eng: *VkQwen4Engine, layer_idx: u32, n_uniq: usize, vectors: u32) void {
         const vk = eng.vk;
         const pr: PcTsRot = .{ .len = eng.D, .n = eng.ts_rot_in, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, @floatFromInt(eng.ts_rot_in))) };
         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_TS_ROT_BF16, eng.s_ts_rot_in, &pr, @sizeOf(PcTsRot), eng.D / eng.ts_rot_in, vectors, 1);
+        if (eng.peel_state) |ps| {
+            if (ps.pack.layerFor(layer_idx)) |ld| {
+                const pa: PcPeelProjA = .{ .n_uniq = @intCast(n_uniq), .topk = eng.TK, .k = eng.D, .rank = ld.rank, .e_lr = ld.e_lr, .mode = 0, .a0_off = ld.ga_off, .a1_off = ld.ua_off };
+                c.tf_vk_l0_dispatch(vk, c.VK_PIPE_TS_PEEL_PROJ_A, ps.s_proj_a_gu, &pa, @sizeOf(PcPeelProjA), 2 * ld.rank, @intCast(n_uniq), 1);
+                const pg: PcTsGuPeel = .{ .n_uniq = @intCast(n_uniq), .topk = eng.TK, .n = eng.MI, .k = eng.D, .rank = ld.rank, .e_lr = ld.e_lr, .gb_off = ld.gb_off, .ub_off = ld.ub_off };
+                c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_TS_GATE_UP_M2_PEEL, ps.s_gu_peel, &pg, @sizeOf(PcTsGuPeel), (eng.MI + 3) / 4, @intCast(n_uniq), 1);
+                return;
+            }
+        }
         const pg: PcTsM2 = .{ .n_uniq = @intCast(n_uniq), .topk = eng.TK, .n = eng.MI, .k = eng.D };
         c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_TS_GATE_UP_M2, eng.s_ts_gu, &pg, @sizeOf(PcTsM2), (eng.MI + 3) / 4, @intCast(n_uniq), 1);
     }
@@ -3735,6 +3811,15 @@ pub const VkQwen4Engine = struct {
         eng.dispatchHereticMoeCol(layer_idx, vectors, true);
         const pr: PcTsRot = .{ .len = eng.MI, .n = eng.ts_rot_mid, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, @floatFromInt(eng.ts_rot_mid))) };
         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_TS_ROT_F32, eng.s_ts_rot_mid, &pr, @sizeOf(PcTsRot), eng.MI / eng.ts_rot_mid, vectors * eng.TK, 1);
+        if (eng.peel_state) |ps| {
+            if (ps.pack.layerFor(layer_idx)) |ld| {
+                const pa: PcPeelProjA = .{ .n_uniq = @intCast(n_uniq), .topk = eng.TK, .k = eng.MI, .rank = ld.rank, .e_lr = ld.e_lr, .mode = 1, .a0_off = ld.da_off, .a1_off = 0 };
+                c.tf_vk_l0_dispatch(vk, c.VK_PIPE_TS_PEEL_PROJ_A, ps.s_proj_a_dn, &pa, @sizeOf(PcPeelProjA), ld.rank, @intCast(n_uniq), 1);
+                const pd: PcTsDnPeel = .{ .n_uniq = @intCast(n_uniq), .topk = eng.TK, .n = eng.D, .k = eng.MI, .rank = ld.rank, .e_lr = ld.e_lr, .db_off = ld.db_off };
+                c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_TS_DOWN_M2_PEEL, ps.s_dn_peel, &pd, @sizeOf(PcTsDnPeel), (eng.D + 7) / 8, @intCast(n_uniq), 1);
+                return;
+            }
+        }
         const pd: PcTsM2 = .{ .n_uniq = @intCast(n_uniq), .topk = eng.TK, .n = eng.D, .k = eng.MI };
         c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_TS_DOWN_M2, eng.s_ts_dn, &pd, @sizeOf(PcTsM2), (eng.D + 7) / 8, @intCast(n_uniq), 1);
     }
@@ -3748,7 +3833,7 @@ pub const VkQwen4Engine = struct {
             um[i * 4 + 0] = smap[e];
             um[i * 4 + 1] = @intCast(i);
             um[i * 4 + 2] = 0xffff_ffff;
-            um[i * 4 + 3] = 0;
+            um[i * 4 + 3] = e;
         }
     }
 
@@ -3836,7 +3921,7 @@ pub const VkQwen4Engine = struct {
     // Same for a token pair (M2 kernels, expert union in ec.b_union).
     fn recordMoeM2(eng: *VkQwen4Engine, ls: LayerSets, n_uniq: usize) void {
         if (eng.ts_on) {
-            eng.tsRecordUp(n_uniq, 2);
+            eng.tsRecordUp(ls.layer_idx, n_uniq, 2);
         } else {
             const pc_gus_m2: PcMoeGusM2 = .{ .n_uniq = @intCast(n_uniq), .topk = eng.TK, .n = eng.MI, .k = eng.D, .w_stride = eng.ec.w_stride, .s_stride = eng.ec.s_stride, .up_w_off = eng.ec.gate_w, .up_s_off = eng.ec.gate_s, .half_slots = eng.ec.half_slots };
             c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_MOE_GATE_UP_SILU_M2, eng.s_moe_gus_m2, &pc_gus_m2, @sizeOf(PcMoeGusM2), (eng.MI + 7) / 8, @intCast(n_uniq), 1);
