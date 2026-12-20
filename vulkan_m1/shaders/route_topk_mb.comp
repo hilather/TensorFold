@@ -12,11 +12,12 @@ layout(set = 0, binding = 2) writeonly buffer WtBuf { float WTS[]; };
 
 layout(push_constant) uniform PC {
     uint experts;     // 256
-    uint topk;        // 8
+    uint topk;        // active kept experts (e.g. 8 or 6)
     uint log_stride;  // floats per token (RLOG_STRIDE_B / 4)
     uint pick_stride; // uints/floats per token (PICKS_STRIDE_B / 4)
     uint n_tok;
     uint tok_off;
+    uint norm_k;      // denominator width (0 or <= topk => topk; e.g. 8 for top-6 w/ top-8 sum)
 } pc;
 
 shared float sh_v[64];
@@ -40,10 +41,11 @@ void main() {
     float v2 = idx2 < pc.experts ? LOGS[lb + idx2] : -3.402823466e38;
     float v3 = idx3 < pc.experts ? LOGS[lb + idx3] : -3.402823466e38;
 
+    uint nk = pc.norm_k > pc.topk ? min(pc.norm_k, pc.experts) : pc.topk;
     float ex[16];
     float top_v = 0.0;
     float total = 0.0;
-    for (uint t = 0u; t < pc.topk; ++t) {
+    for (uint t = 0u; t < nk; ++t) {
         float bv = v0;
         uint bi = idx0;
         if (v1 > bv || (v1 == bv && idx1 < bi)) { bv = v1; bi = idx1; }
@@ -85,10 +87,13 @@ void main() {
         else if (bi == idx3) v3 = -3.402823466e38;
 
         if (tid == 0u) {
-            PICKS[pb + t] = bi;
             if (t == 0u) top_v = bv;
-            ex[t] = exp(bv - top_v);
-            total += ex[t];
+            float ev = exp(bv - top_v);
+            total += ev;
+            if (t < pc.topk) {
+                PICKS[pb + t] = bi;
+                ex[t] = ev;
+            }
         }
     }
     if (tid == 0u) {

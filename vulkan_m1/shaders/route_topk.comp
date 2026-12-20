@@ -1,8 +1,10 @@
 #version 450
 #include "common.glsl"
 
-// Top-8 softmax route + shared gate from FP32 router logits [257].
-// Dispatch: (1, 1, 1) with 64 threads (1 Adreno wave).
+// Top-k softmax route + shared gate from FP32 router logits [257].
+// Optional norm_k > topk (e.g. topk=6, norm_k=8): divide the kept top-k weights by the top-norm_k sum
+// instead of renormalising them to 1 (matches tritspeed PR 55 / TRITSPEED_TOPK_NORM_K).
+// Dispatch: (1, 1, 1) with 64 threads (1 Adreno wave; shared-memory fallback when gl_SubgroupSize < 64).
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer LogBuf { float LOGS[]; };
@@ -11,11 +13,16 @@ layout(set = 0, binding = 2) writeonly buffer WtBuf { float WTS[]; };
 
 layout(push_constant) uniform PC {
     uint experts; // 256
-    uint topk;    // 8
+    uint topk;    // active kept experts (e.g. 8 or 6)
+    uint norm_k;  // denominator width (0 or <= topk => topk; e.g. 8 for top-6 w/ top-8 sum)
 } pc;
+
+shared float sh_v[64];
+shared uint sh_i[64];
 
 void main() {
     uint tid = gl_LocalInvocationID.x; // 0..63 (1 full Adreno wave)
+    bool fast_sg64 = (gl_SubgroupSize >= 64u);
     uint idx0 = tid;
     uint idx1 = tid + 64u;
     uint idx2 = tid + 128u;
@@ -25,24 +32,45 @@ void main() {
     float v2 = idx2 < pc.experts ? LOGS[idx2] : -3.402823466e38;
     float v3 = idx3 < pc.experts ? LOGS[idx3] : -3.402823466e38;
 
+    uint nk = pc.norm_k > pc.topk ? min(pc.norm_k, pc.experts) : pc.topk;
     float ex[16];
     float top_v = 0.0;
     float total = 0.0;
-    for (uint t = 0u; t < pc.topk; ++t) {
+    for (uint t = 0u; t < nk; ++t) {
         float bv = v0;
         uint bi = idx0;
         if (v1 > bv || (v1 == bv && idx1 < bi)) { bv = v1; bi = idx1; }
         if (v2 > bv || (v2 == bv && idx2 < bi)) { bv = v2; bi = idx2; }
         if (v3 > bv || (v3 == bv && idx3 < bi)) { bv = v3; bi = idx3; }
 
-        // 6-step subgroup butterfly reduction across 64-lane wave (exact tie-break: smaller index wins).
-        for (uint mask = 32u; mask > 0u; mask >>= 1u) {
-            float ov = subgroupShuffleXor(bv, mask);
-            uint oi = subgroupShuffleXor(bi, mask);
-            if (ov > bv || (ov == bv && oi < bi)) {
-                bv = ov;
-                bi = oi;
+        if (fast_sg64) {
+            // 6-step subgroup butterfly reduction across 64-lane wave (exact tie-break: smaller index wins).
+            for (uint mask = 32u; mask > 0u; mask >>= 1u) {
+                float ov = subgroupShuffleXor(bv, mask);
+                uint oi = subgroupShuffleXor(bi, mask);
+                if (ov > bv || (ov == bv && oi < bi)) {
+                    bv = ov;
+                    bi = oi;
+                }
             }
+        } else {
+            sh_v[tid] = bv;
+            sh_i[tid] = bi;
+            barrier();
+            for (uint s = 32u; s > 0u; s >>= 1u) {
+                if (tid < s) {
+                    float ov = sh_v[tid + s];
+                    uint oi = sh_i[tid + s];
+                    if (ov > sh_v[tid] || (ov == sh_v[tid] && oi < sh_i[tid])) {
+                        sh_v[tid] = ov;
+                        sh_i[tid] = oi;
+                    }
+                }
+                barrier();
+            }
+            bv = sh_v[0];
+            bi = sh_i[0];
+            barrier();
         }
         if (bi == idx0) v0 = -3.402823466e38;
         else if (bi == idx1) v1 = -3.402823466e38;
@@ -50,10 +78,13 @@ void main() {
         else if (bi == idx3) v3 = -3.402823466e38;
 
         if (tid == 0u) {
-            PICKS[t] = bi;
             if (t == 0u) top_v = bv;
-            ex[t] = exp(bv - top_v);
-            total += ex[t];
+            float ev = exp(bv - top_v);
+            total += ev;
+            if (t < pc.topk) {
+                PICKS[t] = bi;
+                ex[t] = ev;
+            }
         }
     }
     if (tid == 0u) {

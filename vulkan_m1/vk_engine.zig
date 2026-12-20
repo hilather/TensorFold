@@ -1878,7 +1878,7 @@ const ExpertCache = struct {
     fn demand8(ec: *ExpertCache, r: *reader_mod.Reader, layer: usize, picks: []const u32) !void {
         if (ec.bg_active) ec.waitBgPrefetch(r);
         ec.ageHeat(layer);
-        var protected: [8]i32 = @splat(-1);
+        var protected: [16]i32 = @splat(-1);
         for (picks, 0..) |eid, i| {
             const key: usize = layer * 256 + eid;
             const s = ec.key_to_slot[key];
@@ -1901,7 +1901,7 @@ const ExpertCache = struct {
                         break;
                     }
                 }
-                pslot = ec.evictVictimForKey(key, &protected);
+                pslot = ec.evictVictimForKey(key, protected[0..picks.len]);
                 const psu: usize = @intCast(pslot);
                 if (ec.slot_key[psu] >= 0) {
                     ec.key_to_slot[@intCast(ec.slot_key[psu])] = -1;
@@ -2930,7 +2930,7 @@ const PcUpMix = extern struct { hidden: u32, streams: u32, k: u32 };
 const PcGdnFront = extern struct { keys: u32, values: u32, conv_bf16: u32 };
 const PcGdnRecur = extern struct { keys: u32, values: u32, gate_sig: u32, norm_mid: u32, eps: f32 };
 const PcRouterLogits = extern struct { k: u32, experts: u32 };
-const PcRouteTopk = extern struct { experts: u32, topk: u32 };
+const PcRouteTopk = extern struct { experts: u32, topk: u32, norm_k: u32 = 0 };
 const PcMoe = extern struct { slots: u32, n: u32, k: u32, repeat: u32, w_stride: u32, s_stride: u32, w_off: u32, s_off: u32, half_slots: u32 };
 const PcMoeGus = extern struct { slots: u32, n: u32, k: u32, w_stride: u32, s_stride: u32, up_w_off: u32, up_s_off: u32, half_slots: u32 };
 const PcArgmax = extern struct { vocab: u32 };
@@ -2958,7 +2958,7 @@ const PcQ4SnMb = extern struct { n: u32, k: u32, out_off: u32, act: u32, streams
 const PcBf16Mb = extern struct { n: u32, k: u32, act: u32, streams: u32, y_stride: u32, n_tok: u32, tok_off: u32 = 0 };
 const PcUpMixMb = extern struct { hidden: u32, streams: u32, k: u32, n_tok: u32, tok_off: u32 = 0 };
 const PcRouterLogitsMb = extern struct { k: u32, experts: u32, out_stride: u32, n_tok: u32, tok_off: u32 = 0 };
-const PcRouteTopkMb = extern struct { experts: u32, topk: u32, log_stride: u32, pick_stride: u32, n_tok: u32, tok_off: u32 = 0 };
+const PcRouteTopkMb = extern struct { experts: u32, topk: u32, log_stride: u32, pick_stride: u32, n_tok: u32, tok_off: u32 = 0, norm_k: u32 = 0 };
 const PcGdnFrontMb = extern struct { keys: u32, values: u32, conv_bf16: u32, cur_bank: u32, x_stride: u32, n_tok: u32, tok_off: u32 = 0 };
 const PcGdnRecurMb = extern struct { keys: u32, values: u32, gate_sig: u32, norm_mid: u32, eps: f32, cur_bank: u32, x_stride: u32, n_tok: u32, tok_off: u32 = 0 };
 const PcGdnFrontSpec = extern struct { keys: u32, values: u32, conv_bf16: u32, conv_bank: u32, x_stride: u32, n_tok: u32 };
@@ -3361,6 +3361,7 @@ pub const VkQwen4Engine = struct {
     MI: u32,
     NE: u32,
     TK: u32,
+    TOPK_NORM_K: u32,
     VOCAB: u32,
     MAX_CTX: u32,
     PW_STRIDE: u32,
@@ -3519,7 +3520,7 @@ pub const VkQwen4Engine = struct {
             spv(&spv_ple_gate, 7, 12),
             spv(&spv_ple_conv, 5, 12),
             spv(&spv_router_logits, 4, 8),
-            spv(&spv_route_topk, 3, 8),
+            spv(&spv_route_topk, 3, 12),
             if (exp_bits == 2) spv(&spv_moe_gate_up_silu_q2, 9, 32) else if (exp_bits == 3) spv(&spv_moe_gate_up_silu_q3, 9, 32) else spv(&spv_moe_gate_up_silu, 9, 32),
             spv(&spv_argmax_p1, 4, 4),
             spv(&spv_argmax_p2, 4, 0),
@@ -3555,7 +3556,7 @@ pub const VkQwen4Engine = struct {
             spv(&spv_bf16_gemv_mb, 3, 28),
             spv(&spv_hc_up_mix_q4_mb, 6, 20),
             spv(&spv_router_logits_mb, 4, 20),
-            spv(&spv_route_topk_mb, 3, 24),
+            spv(&spv_route_topk_mb, 3, 28),
             spv(&spv_gdn_front_mb, 4, 28),
             spv(&spv_gdn_recur_mb, 7, 36),
             spv(&spv_shared_gua_q4_mb, 8, 12),
@@ -3642,7 +3643,26 @@ pub const VkQwen4Engine = struct {
         const QSA_PW: u32 = NQ * 2 * HD + 2 * NKV * HD;
         const MI: u32 = @intCast(mc.intermediate);
         const NE: u32 = @intCast(mc.experts);
-        const TK: u32 = @intCast(mc.top_k);
+        const default_tk: u32 = @intCast(mc.top_k);
+        const TK: u32 = blk_tk: {
+            if (std.c.getenv("TF_VK_TOPK")) |ep| {
+                if (std.fmt.parseInt(u32, std.mem.span(ep), 10)) |v| {
+                    if (v >= 1 and v <= default_tk and v <= 16) break :blk_tk v;
+                } else |_| {}
+            }
+            break :blk_tk default_tk;
+        };
+        // Optional wider denominator for top-k softmax weights (matches tritspeed PR 55 / TRITSPEED_TOPK_NORM_K):
+        // e.g. TF_VK_TOPK=6 + TF_VK_TOPK_NORM_K=8 (or TRITSPEED_TOPK_NORM_K=8) divides kept top-6 weights by the top-8 sum.
+        const TOPK_NORM_K: u32 = blk_nk: {
+            const raw = std.c.getenv("TF_VK_TOPK_NORM_K") orelse std.c.getenv("TRITSPEED_TOPK_NORM_K");
+            if (raw) |ep| {
+                if (std.fmt.parseInt(u32, std.mem.span(ep), 10)) |v| {
+                    if (v > TK and v <= NE) break :blk_nk v;
+                } else |_| {}
+            }
+            break :blk_nk 0;
+        };
         const VOCAB: u32 = @intCast(mc.vocab);
         const MAX_CTX: u32 = @max(@as(u32, 256), max_ctx_in);
         const centered = mc.norm_weights == .hf_gamma;
@@ -4474,6 +4494,7 @@ pub const VkQwen4Engine = struct {
             .MI = MI,
             .NE = NE,
             .TK = TK,
+            .TOPK_NORM_K = TOPK_NORM_K,
             .VOCAB = VOCAB,
             .MAX_CTX = MAX_CTX,
             .PW_STRIDE = PW_STRIDE,
@@ -4697,7 +4718,7 @@ pub const VkQwen4Engine = struct {
                 }
             }
         }
-        std.debug.print("VK_ENGINE_READY layers={d} cache_slots={d} (p2={d} p1={d}) cache_mb={d} rss_mb={d} swap_mb={d} max_ctx={d} mtp={d} q4={d} exp_bits={d} pf={d} overlap={d} chunks={d} evict={s} prefill_chunk={d} hmx_prefill={d}\n", .{ eng.mc.layers, eng.ec.slots, eng.ec.slots_p2, eng.ec.slots - eng.ec.slots_p2, cache_mb, rss_mb, swap_mb, MAX_CTX, @intFromBool(want_mtp), @intFromBool(q4_mode), exp_bits, eng.pf_max, @intFromBool(eng.hit_overlap), eng.ec.io_chunks, if (eng.ec.evict_lfu) "lfu" else "lru", if (eng.ck) |k| k.max_tok else 0, @intFromBool(eng.hmx_prefill) });
+        std.debug.print("VK_ENGINE_READY layers={d} cache_slots={d} (p2={d} p1={d}) cache_mb={d} rss_mb={d} swap_mb={d} max_ctx={d} mtp={d} q4={d} exp_bits={d} topk={d} topk_norm_k={d} pf={d} overlap={d} chunks={d} evict={s} prefill_chunk={d} hmx_prefill={d}\n", .{ eng.mc.layers, eng.ec.slots, eng.ec.slots_p2, eng.ec.slots - eng.ec.slots_p2, cache_mb, rss_mb, swap_mb, MAX_CTX, @intFromBool(want_mtp), @intFromBool(q4_mode), exp_bits, eng.TK, if (eng.TOPK_NORM_K > eng.TK) eng.TOPK_NORM_K else eng.TK, eng.pf_max, @intFromBool(eng.hit_overlap), eng.ec.io_chunks, if (eng.ec.evict_lfu) "lfu" else "lru", if (eng.ck) |k| k.max_tok else 0, @intFromBool(eng.hmx_prefill) });
         return eng;
     }
 
@@ -4838,7 +4859,7 @@ pub const VkQwen4Engine = struct {
             c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_ROUTER_LOGITS, ls.s_pf_router_logits, &pc_rl, @sizeOf(PcRouterLogits), r_wg, 1, 1);
         }
         c.tf_vk_l0_barrier(vk);
-        const pc_tk: PcRouteTopk = .{ .experts = eng.NE, .topk = eng.TK };
+        const pc_tk: PcRouteTopk = .{ .experts = eng.NE, .topk = eng.TK, .norm_k = eng.TOPK_NORM_K };
         c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_ROUTE_TOPK, eng.s_route_topk, &pc_tk, @sizeOf(PcRouteTopk), 1, 1, 1);
     }
 
@@ -5438,10 +5459,10 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
             const do_spec = (step_spec and L + 1 < eng.mc.layers);
             if (do_spec) {
                 const logs = eng.b_pf_logs.asF32()[0..eng.NE];
-                const need = @max(eng.spec_topk, 9);
+                const need = @max(eng.spec_topk, eng.TK + 1);
                 var used: [256]bool = @splat(false);
-                var top_id: [12]u32 = undefined;
-                var top_val: [12]f32 = undefined;
+                var top_id: [17]u32 = undefined;
+                var top_val: [17]f32 = undefined;
                 for (0..need) |k| {
                     var bv: f32 = -std.math.inf(f32);
                     var bi: u32 = 0;
@@ -5455,7 +5476,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                     top_id[k] = bi;
                     top_val[k] = bv;
                 }
-                const s9 = top_val[8];
+                const s9 = top_val[eng.TK];
                 for (0..eng.spec_topk) |k| {
                     if (top_val[k] - s9 >= eng.spec_margin) {
                         spec_ids[spec_n] = top_id[k];
@@ -5631,18 +5652,20 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
         }
         c.tf_vk_l0_barrier(vk);
         if (eng.s_route_topk_m2 >= 0) {
-            const pc_tk_m2: PcRouteTopkMb = .{ .experts = eng.NE, .topk = eng.TK, .log_stride = RLOG_STRIDE_B / 4, .pick_stride = PICKS_STRIDE_B / 4, .n_tok = 2, .tok_off = 0 };
+            const pc_tk_m2: PcRouteTopkMb = .{ .experts = eng.NE, .topk = eng.TK, .log_stride = RLOG_STRIDE_B / 4, .pick_stride = PICKS_STRIDE_B / 4, .n_tok = 2, .tok_off = 0, .norm_k = eng.TOPK_NORM_K };
             c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_ROUTE_TOPK_MB, eng.s_route_topk_m2, &pc_tk_m2, @sizeOf(PcRouteTopkMb), 2, 1, 1);
             if (pf_this) {
-                c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_ROUTE_TOPK_MB, eng.s_pf_topk_m2, &pc_tk_m2, @sizeOf(PcRouteTopkMb), 2, 1, 1);
+                const pc_pf_m2: PcRouteTopkMb = .{ .experts = eng.NE, .topk = eng.TK, .log_stride = RLOG_STRIDE_B / 4, .pick_stride = PICKS_STRIDE_B / 4, .n_tok = 2, .tok_off = 0, .norm_k = 0 };
+                c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_ROUTE_TOPK_MB, eng.s_pf_topk_m2, &pc_pf_m2, @sizeOf(PcRouteTopkMb), 2, 1, 1);
             }
         } else {
-            const pc_tk: PcRouteTopk = .{ .experts = eng.NE, .topk = eng.TK };
+            const pc_tk: PcRouteTopk = .{ .experts = eng.NE, .topk = eng.TK, .norm_k = eng.TOPK_NORM_K };
             c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_ROUTE_TOPK, eng.s_route_topk, &pc_tk, @sizeOf(PcRouteTopk), 1, 1, 1);
             c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_ROUTE_TOPK, eng.s_route_topk_t1, &pc_tk, @sizeOf(PcRouteTopk), 1, 1, 1);
             if (pf_this) {
-                c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_ROUTE_TOPK, eng.s_pf_topk, &pc_tk, @sizeOf(PcRouteTopk), 1, 1, 1);
-                c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_ROUTE_TOPK, eng.s_pf_topk_t1, &pc_tk, @sizeOf(PcRouteTopk), 1, 1, 1);
+                const pc_pf: PcRouteTopk = .{ .experts = eng.NE, .topk = eng.TK, .norm_k = 0 };
+                c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_ROUTE_TOPK, eng.s_pf_topk, &pc_pf, @sizeOf(PcRouteTopk), 1, 1, 1);
+                c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_ROUTE_TOPK, eng.s_pf_topk_t1, &pc_pf, @sizeOf(PcRouteTopk), 1, 1, 1);
             }
         }
     }
@@ -5750,10 +5773,11 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
             c.tf_vk_l0_dispatch_ind_nb(vk, c.VK_PIPE_ROUTER_LOGITS_M2, ls_next.s_pf_router_logits, &pc_rl_m2, @sizeOf(PcRouterLogitsM2), ibuf, sb + 17 * 16);
         }
         c.tf_vk_l0_barrier(vk);
-        const pc_tk_m2: PcRouteTopkMb = .{ .experts = eng.NE, .topk = eng.TK, .log_stride = RLOG_STRIDE_B / 4, .pick_stride = PICKS_STRIDE_B / 4, .n_tok = 2, .tok_off = 0 };
+        const pc_tk_m2: PcRouteTopkMb = .{ .experts = eng.NE, .topk = eng.TK, .log_stride = RLOG_STRIDE_B / 4, .pick_stride = PICKS_STRIDE_B / 4, .n_tok = 2, .tok_off = 0, .norm_k = eng.TOPK_NORM_K };
         c.tf_vk_l0_dispatch_ind_nb(vk, c.VK_PIPE_ROUTE_TOPK_MB, eng.s_route_topk_m2, &pc_tk_m2, @sizeOf(PcRouteTopkMb), ibuf, sb + 18 * 16);
         if (pf_this) {
-            c.tf_vk_l0_dispatch_ind_nb(vk, c.VK_PIPE_ROUTE_TOPK_MB, eng.s_pf_topk_m2, &pc_tk_m2, @sizeOf(PcRouteTopkMb), ibuf, sb + 18 * 16);
+            const pc_pf_m2: PcRouteTopkMb = .{ .experts = eng.NE, .topk = eng.TK, .log_stride = RLOG_STRIDE_B / 4, .pick_stride = PICKS_STRIDE_B / 4, .n_tok = 2, .tok_off = 0, .norm_k = 0 };
+            c.tf_vk_l0_dispatch_ind_nb(vk, c.VK_PIPE_ROUTE_TOPK_MB, eng.s_pf_topk_m2, &pc_pf_m2, @sizeOf(PcRouteTopkMb), ibuf, sb + 18 * 16);
         }
     }
 
@@ -5921,8 +5945,8 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
         const picks1_u32 = picks_u32[PICKS_STRIDE_B / 4 ..];
         const pf_picks_u32 = eng.b_pf_picks.asU32();
         const pf_picks1_u32 = pf_picks_u32[PICKS_STRIDE_B / 4 ..];
-        var saved_pf0: [8]u32 = undefined;
-        var saved_pf1: [8]u32 = undefined;
+        var saved_pf0: [16]u32 = undefined;
+        var saved_pf1: [16]u32 = undefined;
         var L: usize = 0;
         while (L < eng.mc.layers) {
             const ls = eng.layers[L];
@@ -5932,8 +5956,8 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
             }
             const has_pf_cand = (eng.pf_max > 0 and L + 1 < eng.mc.layers);
             if (has_pf_cand) {
-                @memcpy(&saved_pf0, pf_picks_u32[0..eng.TK]);
-                @memcpy(&saved_pf1, pf_picks1_u32[0..eng.TK]);
+                @memcpy(saved_pf0[0..eng.TK], pf_picks_u32[0..eng.TK]);
+                @memcpy(saved_pf1[0..eng.TK], pf_picks1_u32[0..eng.TK]);
             }
             const gp = st_on and gpuProfOn();
             const use_hit_overlap = eng.ts_on and eng.hit_overlap and !eng.hasHereticMoeCol();
@@ -6400,7 +6424,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
 
         const pc_rl: PcRouterLogitsMb = .{ .k = eng.D, .experts = eng.NE, .out_stride = RLOG_STRIDE_B / 4, .n_tok = n_tok };
         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_ROUTER_LOGITS_MB, ls.s_router_logits, &pc_rl, @sizeOf(PcRouterLogitsMb), (eng.NE + 2) / 2, 1, 1);
-        const pc_tk: PcRouteTopkMb = .{ .experts = eng.NE, .topk = eng.TK, .log_stride = RLOG_STRIDE_B / 4, .pick_stride = PICKS_STRIDE_B / 4, .n_tok = n_tok };
+        const pc_tk: PcRouteTopkMb = .{ .experts = eng.NE, .topk = eng.TK, .log_stride = RLOG_STRIDE_B / 4, .pick_stride = PICKS_STRIDE_B / 4, .n_tok = n_tok, .norm_k = eng.TOPK_NORM_K };
         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_ROUTE_TOPK_MB, eng.s_route_topk_m2, &pc_tk, @sizeOf(PcRouteTopkMb), n_tok, 1, 1);
     }
 
@@ -7392,7 +7416,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_HC_UP_MIX_Q4_MB, ls.s_mlp_up_mb, &pc_mu, @sizeOf(PcUpMixMb), (eng.D + 3) / 4, (m + 3) / 4, 1);
                         const pc_rl_mb: PcRouterLogitsMb = .{ .k = eng.D, .experts = eng.NE, .out_stride = RLOG_STRIDE_B / 4, .n_tok = m, .tok_off = r0 };
                         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_ROUTER_LOGITS_MB, ls.s_router_logits_mb, &pc_rl_mb, @sizeOf(PcRouterLogitsMb), r_wg, (m + 3) / 4, 1);
-                        const pc_tk_mb: PcRouteTopkMb = .{ .experts = eng.NE, .topk = eng.TK, .log_stride = RLOG_STRIDE_B / 4, .pick_stride = PICKS_STRIDE_B / 4, .n_tok = m, .tok_off = r0 };
+                        const pc_tk_mb: PcRouteTopkMb = .{ .experts = eng.NE, .topk = eng.TK, .log_stride = RLOG_STRIDE_B / 4, .pick_stride = PICKS_STRIDE_B / 4, .n_tok = m, .tok_off = r0, .norm_k = eng.TOPK_NORM_K };
                         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_ROUTE_TOPK_MB, ck.s_route_topk_mb, &pc_tk_mb, @sizeOf(PcRouteTopkMb), m, 1, 1);
                         if (c.tf_vk_l0_submit_async(vk) != 0) {
                 return error.VkSubmitFailed;
@@ -7430,7 +7454,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                     const pc_rl_mb: PcRouterLogitsMb = .{ .k = eng.D, .experts = eng.NE, .out_stride = RLOG_STRIDE_B / 4, .n_tok = n_tok };
                     const r_wg: u32 = (eng.NE + 2) / 2;
                     c.tf_vk_l0_dispatch(vk, c.VK_PIPE_ROUTER_LOGITS_MB, ls.s_router_logits_mb, &pc_rl_mb, @sizeOf(PcRouterLogitsMb), r_wg, (n_tok + 3) / 4, 1);
-                    const pc_tk_mb: PcRouteTopkMb = .{ .experts = eng.NE, .topk = eng.TK, .log_stride = RLOG_STRIDE_B / 4, .pick_stride = PICKS_STRIDE_B / 4, .n_tok = n_tok };
+                    const pc_tk_mb: PcRouteTopkMb = .{ .experts = eng.NE, .topk = eng.TK, .log_stride = RLOG_STRIDE_B / 4, .pick_stride = PICKS_STRIDE_B / 4, .n_tok = n_tok, .norm_k = eng.TOPK_NORM_K };
                     c.tf_vk_l0_dispatch(vk, c.VK_PIPE_ROUTE_TOPK_MB, ck.s_route_topk_mb, &pc_tk_mb, @sizeOf(PcRouteTopkMb), n_tok, 1, 1);
                 } else {
                     for (0..n_units) |u| {
@@ -7452,7 +7476,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                         const r_wg: u32 = (eng.NE + 2) / 2;
                         c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_ROUTER_LOGITS_M2, ls.s_router_logits, &pc_rl_m2, @sizeOf(PcRouterLogitsM2), r_wg, 1, 1);
                         c.tf_vk_l0_barrier(vk);
-                        const pc_tk: PcRouteTopk = .{ .experts = eng.NE, .topk = eng.TK };
+                        const pc_tk: PcRouteTopk = .{ .experts = eng.NE, .topk = eng.TK, .norm_k = eng.TOPK_NORM_K };
                         c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_ROUTE_TOPK, eng.s_route_topk, &pc_tk, @sizeOf(PcRouteTopk), 1, 1, 1);
                         c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_ROUTE_TOPK, eng.s_route_topk_t1, &pc_tk, @sizeOf(PcRouteTopk), 1, 1, 1);
                         c.tf_vk_l0_barrier(vk);
@@ -8257,7 +8281,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
         c.tf_vk_l0_dispatch(vk, eng.p_hc_up, ms.s_mlp_up, &pc_mu, @sizeOf(PcUpMix), (eng.D + 3) / 4, 1, 1);
         const pc_rl: PcRouterLogits = .{ .k = eng.D, .experts = eng.NE };
         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_ROUTER_LOGITS, ms.s_router_logits, &pc_rl, @sizeOf(PcRouterLogits), (eng.NE + 2) / 2, 1, 1);
-        const pc_tk: PcRouteTopk = .{ .experts = eng.NE, .topk = eng.TK };
+        const pc_tk: PcRouteTopk = .{ .experts = eng.NE, .topk = eng.TK, .norm_k = eng.TOPK_NORM_K };
         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_ROUTE_TOPK, eng.s_route_topk, &pc_tk, @sizeOf(PcRouteTopk), 1, 1, 1);
 
         const can_chain_mtp = eng.ts_on and eng.q4_mode and eng.s_chain_plan >= 0;
@@ -8320,7 +8344,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
         c.tf_vk_l0_dispatch(vk, eng.p_hc_up, ms.s_mlp_up, &pc_mu, @sizeOf(PcUpMix), (eng.D + 3) / 4, 1, 1);
         const pc_rl: PcRouterLogits = .{ .k = eng.D, .experts = eng.NE };
         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_ROUTER_LOGITS, ms.s_router_logits, &pc_rl, @sizeOf(PcRouterLogits), (eng.NE + 2) / 2, 1, 1);
-        const pc_tk: PcRouteTopk = .{ .experts = eng.NE, .topk = eng.TK };
+        const pc_tk: PcRouteTopk = .{ .experts = eng.NE, .topk = eng.TK, .norm_k = eng.TOPK_NORM_K };
         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_ROUTE_TOPK, eng.s_route_topk, &pc_tk, @sizeOf(PcRouteTopk), 1, 1, 1);
 
         const can_chain_mtp = eng.ts_on and eng.q4_mode and eng.s_chain_plan >= 0;
