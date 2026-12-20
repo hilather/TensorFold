@@ -1,0 +1,53 @@
+#version 450
+#include "common.glsl"
+
+// Ternary-plane cached MoE down_proj: YS[slot][c] = down_c . hr[slot], BF16 out (what moe_combine_shared reads).
+// hr is the expert's rotated SiLU product (ts_rot.comp over moe_ptq_gate_up's H). The down rows follow the
+// 2*d_ff gate/up rows in the record, so they start at word 2 * d_ff * (d_model/128) * BLOCK_WORDS (down_off).
+// Dispatch: (ceil(n / 2), slots, 1) with 64 threads; each 32-lane half takes one row.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { float X[]; };
+layout(set = 0, binding = 1) readonly buffer WBuf0 { uint W0[]; };
+layout(set = 0, binding = 2) readonly buffer WBuf1 { uint W1[]; };
+layout(set = 0, binding = 3) readonly buffer IdBuf { uint IDS[]; };
+layout(set = 0, binding = 4) readonly buffer RecBuf { uint REC[]; };
+layout(set = 0, binding = 5) writeonly buffer OutBuf { uint16_t YS[]; };
+
+layout(push_constant) uniform PC {
+    uint slots;    // as moe_ptq_gate_up
+    uint n;        // d_model
+    uint k;        // d_ff
+    uint down_off; // words from the record start to the first down row
+} pc;
+
+bool g_hi;
+uint W(uint i) { return g_hi ? W1[i] : W0[i]; }
+uint g_xoff;
+float XS(uint i) { return X[g_xoff + i]; }
+
+#include "ts_common.glsl"
+
+void main() {
+    uint nb = pc.k >> 7u;
+    uint lane = gl_LocalInvocationID.x & 31u;
+    uint c = gl_WorkGroupID.x * 2u + (gl_LocalInvocationID.x >> 5u);
+    uint slot = gl_WorkGroupID.y;
+    uint n_slots = pc.slots & 255u;
+    uint slot_mask = pc.slots >> 8u;
+    if (slot >= n_slots) return;
+    if (slot_mask != 0u && ((slot_mask >> slot) & 1u) == 0u) return;
+    bool live = c < pc.n;
+    uint rec = REC[IDS[slot]];
+    if (rec == 0xffffffffu) {
+        if (live && lane == 0u) YS[slot * pc.n + c] = uint16_t(0u);
+        return;
+    }
+    g_hi = (rec & 0x80000000u) != 0u;
+    g_xoff = slot * pc.k;
+    uint base = (rec & 0x7fffffffu) + pc.down_off;
+    uint cc = live ? c : 0u;
+    float y = row_dot(base + cc * nb * BLOCK_WORDS, nb, lane, 0u);
+    y = xor_reduce32(y);
+    if (live && lane == 0u) YS[slot * pc.n + c] = to_bf16(y);
+}

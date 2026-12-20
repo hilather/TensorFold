@@ -2,13 +2,14 @@
 #include <vulkan/vulkan.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <time.h>
 #include <string.h>
 #include <dlfcn.h>
 #include <signal.h>
 
 #define MAX_BUFS 4096
 #define MAX_SETS 8192
-#define MAX_PIPES 64
+#define MAX_PIPES 128
 #define MAX_SLABS 64
 #define SLAB_BYTES (256ull * 1024ull * 1024ull)
 
@@ -58,7 +59,40 @@ typedef struct {
     uint32_t buf_count;
     VkDescriptorSet sets[MAX_SETS];
     uint32_t set_count;
+    uint32_t n_disp;        /* dispatches recorded into cmd since the last begin */
+    int auto_flush_failed;  /* an automatic mid-buffer flush failed: the next submit reports it */
 } VkCtx;
+
+/* Very long command buffers lose the device on Adreno (VK_ERROR_DEVICE_LOST). When one buffer reaches
+ * TF_VK_AUTO_FLUSH dispatches (default 1024, 0 = off), it is submitted and waited for and recording goes on
+ * in a fresh buffer behind a full compute barrier: same commands, same order, so results are unchanged. */
+static uint32_t auto_flush_limit(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("TF_VK_AUTO_FLUSH");
+        v = e ? atoi(e) : 1024;
+        if (v < 0) v = 0;
+    }
+    return (uint32_t) v;
+}
+// TF_VK_SPIN_US: poll the fence for up to this many microseconds before sleeping in vkWaitForFences.
+// Sleeping costs a wake-up after the GPU signals; a decode step waits 41 times. Default 0 (off).
+static uint32_t spin_us(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("TF_VK_SPIN_US");
+        v = e ? atoi(e) : 0;
+        if (v < 0) v = 0;
+    }
+    return (uint32_t) v;
+}
+static uint64_t mono_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t) ts.tv_sec * 1000000ull + (uint64_t) ts.tv_nsec / 1000ull;
+}
+int tf_vk_l0_begin(void *opaque);
+int tf_vk_l0_submit_wait(void *opaque);
 
 static void drop_buf(VkCtx *c, VkBuf *b) {
     if (b->memory && b->mapped) vkUnmapMemory(c->device, b->memory);
@@ -419,6 +453,9 @@ int tf_vk_l0_begin(void *opaque) {
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
     };
     if (vkBeginCommandBuffer(c->cur_cmd, &bi) != VK_SUCCESS) return -1;
+    // A fresh recording: forget any earlier failed auto flush (its error was reported by the next submit).
+    c->n_disp = 0;
+    c->auto_flush_failed = 0;
     VkMemoryBarrier mb = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_HOST_WRITE_BIT,
@@ -474,7 +511,8 @@ int tf_vk_l0_submit_static_wait(void *opaque, uint32_t slot) {
         .pCommandBuffers = &c->static_cmds[slot],
     };
     if (vkQueueSubmit(c->queue, 1, &si, c->fence) != VK_SUCCESS) return -1;
-    if (vkWaitForFences(c->device, 1, &c->fence, VK_TRUE, 10000000000ull) != VK_SUCCESS) return -1;
+    VkResult wr = vkWaitForFences(c->device, 1, &c->fence, VK_TRUE, 10000000000ull);
+    if (wr != VK_SUCCESS) { fprintf(stderr, "VK_L0 vkWaitForFences=%d\n", (int) wr); return -1; }
     return 0;
 }
 
@@ -482,6 +520,24 @@ void tf_vk_l0_dispatch_nb(void *opaque, uint32_t pipe_id, int32_t set_id,
                           const void *pc, uint32_t pc_bytes,
                           uint32_t gx, uint32_t gy, uint32_t gz) {
     VkCtx *c = (VkCtx *)opaque;
+    // After a failed auto flush the command buffer is not recording: record nothing until the next begin.
+    if (!c || c->auto_flush_failed) return;
+    uint32_t lim = auto_flush_limit();
+    if (lim && c->cur_cmd == c->cmd && ++c->n_disp > lim) {
+        if (tf_vk_l0_submit_wait(opaque) != 0 || tf_vk_l0_begin(opaque) != 0) {
+            c->auto_flush_failed = 1;
+            fprintf(stderr, "VK_L0 auto flush failed\n");
+            return;
+        }
+        c->n_disp = 1;
+        VkMemoryBarrier fb = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+        };
+        vkCmdPipelineBarrier(c->cur_cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0, 1, &fb, 0, NULL, 0, NULL);
+    }
     vkCmdBindPipeline(c->cur_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipes[pipe_id].pipe);
     vkCmdBindDescriptorSets(c->cur_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipes[pipe_id].pl,
                             0, 1, &c->sets[set_id], 0, NULL);
@@ -493,6 +549,7 @@ void tf_vk_l0_dispatch_nb(void *opaque, uint32_t pipe_id, int32_t set_id,
 
 void tf_vk_l0_barrier(void *opaque) {
     VkCtx *c = (VkCtx *)opaque;
+    if (!c || c->auto_flush_failed) return;
     VkMemoryBarrier mb = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
@@ -512,6 +569,7 @@ void tf_vk_l0_dispatch(void *opaque, uint32_t pipe_id, int32_t set_id,
 int tf_vk_l0_submit_async(void *opaque) {
     VkCtx *c = (VkCtx *)opaque;
     if (!c) return -1;
+    if (c->auto_flush_failed) { c->auto_flush_failed = 0; return -1; }
     VkMemoryBarrier mb = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
@@ -519,21 +577,33 @@ int tf_vk_l0_submit_async(void *opaque) {
     };
     vkCmdPipelineBarrier(c->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
                          0, 1, &mb, 0, NULL, 0, NULL);
-    if (vkEndCommandBuffer(c->cmd) != VK_SUCCESS) return -1;
+    VkResult er = vkEndCommandBuffer(c->cmd);
+    if (er != VK_SUCCESS) { fprintf(stderr, "VK_L0 vkEndCommandBuffer=%d\n", (int) er); return -1; }
     if (vkResetFences(c->device, 1, &c->fence) != VK_SUCCESS) return -1;
     VkSubmitInfo si = {
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
         .commandBufferCount = 1,
         .pCommandBuffers = &c->cmd,
     };
-    if (vkQueueSubmit(c->queue, 1, &si, c->fence) != VK_SUCCESS) return -1;
+    VkResult sr = vkQueueSubmit(c->queue, 1, &si, c->fence);
+    if (sr != VK_SUCCESS) { fprintf(stderr, "VK_L0 vkQueueSubmit=%d\n", (int) sr); return -1; }
     return 0;
 }
 
 int tf_vk_l0_wait(void *opaque) {
     VkCtx *c = (VkCtx *)opaque;
     if (!c) return -1;
-    if (vkWaitForFences(c->device, 1, &c->fence, VK_TRUE, 10000000000ull) != VK_SUCCESS) return -1;
+    uint32_t spin = spin_us();
+    if (spin) {
+        uint64_t t_end = mono_us() + spin;
+        do {
+            VkResult fs = vkGetFenceStatus(c->device, c->fence);
+            if (fs == VK_SUCCESS) return 0;
+            if (fs != VK_NOT_READY) { fprintf(stderr, "VK_L0 vkGetFenceStatus=%d\n", (int) fs); return -1; }
+        } while (mono_us() < t_end);
+    }
+    VkResult wr = vkWaitForFences(c->device, 1, &c->fence, VK_TRUE, 10000000000ull);
+    if (wr != VK_SUCCESS) { fprintf(stderr, "VK_L0 vkWaitForFences=%d\n", (int) wr); return -1; }
     return 0;
 }
 
@@ -544,11 +614,13 @@ int tf_vk_l0_submit_wait(void *opaque) {
 
 void tf_vk_l0_ts_reset(void *opaque, uint32_t count) {
     VkCtx *c = (VkCtx *)opaque;
+    if (c && c->auto_flush_failed) return;
     if (c && c->qpool) vkCmdResetQueryPool(c->cur_cmd, c->qpool, 0, count);
 }
 
 void tf_vk_l0_ts(void *opaque, uint32_t idx) {
     VkCtx *c = (VkCtx *)opaque;
+    if (c && c->auto_flush_failed) return;
     if (c && c->qpool) vkCmdWriteTimestamp(c->cur_cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, c->qpool, idx);
 }
 

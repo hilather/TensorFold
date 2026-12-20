@@ -133,6 +133,8 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
     const prompt_cap: usize = @as(usize, want_max_ctx) -| 256;
     if (ids.len == 0 or ids.len > prompt_cap) return error.PromptTooLong;
 
+    // TF_VK_PACE_TPS: decode pace cap for command-line runs (the app sets it with tf_vk_chat_set_pace).
+    if (std.c.getenv("TF_VK_PACE_TPS")) |v| perf.setGlobalPace(std.fmt.parseFloat(f32, std.mem.span(v)) catch 0);
     const max_tokens_req: usize = if (std.c.getenv("TF_VK_CHAT_MAX_TOKENS")) |v|
         try std.fmt.parseInt(usize, std.mem.span(v), 10)
     else if (std.c.getenv("TF_CPU_CHAT_MAX_TOKENS")) |v|
@@ -367,6 +369,11 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
     var n_tok_ns: usize = 0;
     const acc0 = eng.mtp_accepted;
     const rej0 = eng.mtp_rejected;
+    // Thinking split: where </think> lands, and draft acceptance before / after it (VK_THINK_SPLIT).
+    const think_end_id = tokenizer.specialTokenId("</think>");
+    var think_at: ?usize = null;
+    var acc_think: @TypeOf(eng.mtp_accepted) = 0;
+    var rej_think: @TypeOf(eng.mtp_rejected) = 0;
 
     const publishStats = struct {
         fn call(
@@ -416,6 +423,11 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
         while (generated.items.len < max_tokens) {
             if (stopped.load(.acquire)) break;
             if (isEos(next_tok, eos_im_end, eos_eot)) break;
+            if (think_at == null) if (think_end_id) |te| if (std.mem.indexOfScalar(u32, generated.items, te)) |i| {
+                think_at = i;
+                acc_think = eng.mtp_accepted - acc0;
+                rej_think = eng.mtp_rejected - rej0;
+            };
 
             try generated.append(a, next_tok);
             const text0 = try stream_dec.decode(a, generated.items);
@@ -526,6 +538,19 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
         const l256_tps = if (dt_last > 0) 255.0 / dt_last else 0.0;
         std.debug.print("VK_CHAT_WINDOW first256_tps={d:.2} last256_tps={d:.2} n={d}\n", .{ f256_tps, l256_tps, n_tok_ns });
     }
+    if (think_at == null) if (think_end_id) |te| if (std.mem.indexOfScalar(u32, generated.items, te)) |i| {
+        think_at = i;
+        acc_think = t_acc;
+        rej_think = t_rej;
+    };
+    if (think_at) |i| {
+        const ans_i = @min(i + 1, n_tok_ns -| 1);
+        const think_ms = if (n_tok_ns > 0) (tok_ns[i] -| t_first) / 1_000_000 else 0;
+        const first_answer_ms = if (n_tok_ns > 0) (tok_ns[ans_i] -| t_first) / 1_000_000 else 0;
+        std.debug.print("VK_THINK_SPLIT think_tokens={d} think_ms={d} first_answer_ms_after_prefill={d} prefill_ms={d} acc_think={d}/{d} acc_answer={d}/{d}\n", .{
+            i, think_ms, first_answer_ms, prefill_ms, acc_think, acc_think + rej_think, t_acc - acc_think, (t_acc + t_rej) - (acc_think + rej_think),
+        });
+    } else std.debug.print("VK_THINK_SPLIT think_tokens=none generated={d}\n", .{gen_n});
     std.debug.print("VK_CHAT_DONE generated={d} decode_ms={d} ({d:.2} tok/s) mtp_acc={d}/{d} hits={d} misses={d} logits_sha={x}\n", .{
         gen_n, dec_ms, dec_tps, t_acc, t_acc + t_rej, reply_hits, reply_misses, digest[0..8],
     });
