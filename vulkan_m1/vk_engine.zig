@@ -3346,6 +3346,7 @@ pub const VkQwen4Engine = struct {
                 }
             }
         }
+        if (stepTimingOn()) std.debug.print("VK_DIMS D={d} W={d} S={d} LR={d} CH={d} VW={d} VH={d} NQ={d} NKV={d} HD={d} MI={d} NE={d} TK={d} VOCAB={d} ple_dim={d}\n", .{ eng.D, eng.W, eng.S, eng.LR, eng.CH, eng.VW, eng.VH, eng.NQ, eng.NKV, eng.HD, eng.MI, eng.NE, eng.TK, eng.VOCAB, eng.mc.ple_dim });
         std.debug.print("VK_ENGINE_READY layers={d} cache_slots={d} cache_mb={d} rss_mb={d} swap_mb={d} max_ctx={d} mtp={d} q4={d} exp_bits={d} pf={d} chunks={d} evict={s} prefill_chunk={d} hmx_prefill={d}\n", .{ eng.mc.layers, eng.ec.slots, cache_mb, rss_mb, swap_mb, MAX_CTX, @intFromBool(want_mtp), @intFromBool(q4_mode), exp_bits, pf_max, eng.ec.io_chunks, if (eng.ec.evict_lfu) "lfu" else "lru", if (eng.ck) |k| k.max_tok else 0, @intFromBool(eng.hmx_prefill) });
         return eng;
     }
