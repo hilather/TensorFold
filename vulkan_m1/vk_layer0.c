@@ -2,6 +2,7 @@
 #include <vulkan/vulkan.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <time.h>
 #include <string.h>
 #include <dlfcn.h>
 #include <signal.h>
@@ -73,6 +74,22 @@ static uint32_t auto_flush_limit(void) {
         if (v < 0) v = 0;
     }
     return (uint32_t) v;
+}
+// TF_VK_SPIN_US: poll the fence for up to this many microseconds before sleeping in vkWaitForFences.
+// Sleeping costs a wake-up after the GPU signals; a decode step waits 41 times. Default 0 (off).
+static uint32_t spin_us(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("TF_VK_SPIN_US");
+        v = e ? atoi(e) : 0;
+        if (v < 0) v = 0;
+    }
+    return (uint32_t) v;
+}
+static uint64_t mono_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t) ts.tv_sec * 1000000ull + (uint64_t) ts.tv_nsec / 1000ull;
 }
 int tf_vk_l0_begin(void *opaque);
 int tf_vk_l0_submit_wait(void *opaque);
@@ -576,6 +593,15 @@ int tf_vk_l0_submit_async(void *opaque) {
 int tf_vk_l0_wait(void *opaque) {
     VkCtx *c = (VkCtx *)opaque;
     if (!c) return -1;
+    uint32_t spin = spin_us();
+    if (spin) {
+        uint64_t t_end = mono_us() + spin;
+        do {
+            VkResult fs = vkGetFenceStatus(c->device, c->fence);
+            if (fs == VK_SUCCESS) return 0;
+            if (fs != VK_NOT_READY) { fprintf(stderr, "VK_L0 vkGetFenceStatus=%d\n", (int) fs); return -1; }
+        } while (mono_us() < t_end);
+    }
     VkResult wr = vkWaitForFences(c->device, 1, &c->fence, VK_TRUE, 10000000000ull);
     if (wr != VK_SUCCESS) { fprintf(stderr, "VK_L0 vkWaitForFences=%d\n", (int) wr); return -1; }
     return 0;
