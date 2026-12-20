@@ -608,7 +608,8 @@ fn openTsPack(a: std.mem.Allocator, d_model: u32, d_ff: u32, n_exp: u32) !?TsPac
         .ents = ents,
         // The 1-plane pool's slot stride is half of this (ExpertCache.init), so it must hold the largest 1-plane
         // record: an all-ptq1_0 pack has rec_max = one 1-plane record, and stride/2 would overlap slots.
-        .stride = @intCast((@max(rec_max, 2 * rec_max_one) + 4095) & ~@as(usize, 4095)),
+        // A pack with no two-plane records uses one-plane records as full slots (see ExpertCache.init).
+        .stride = @intCast(((if (n_two == 0) rec_max else @max(rec_max, 2 * rec_max_one)) + 4095) & ~@as(usize, 4095)),
         .part_max = part_max,
         .rot_in = rin,
         .rot_mid = rmid,
@@ -1617,7 +1618,9 @@ const ExpertCache = struct {
         const up_w: u32 = gate_w;
         const down_w: u32 = (d * (mi / 8)) * @as(u32, exp_bits);
         const w_stride: u32 = if (ts_stride > 0) ts_stride else gate_w + up_w + down_w;
-        const w_stride_p1: u32 = if (ts_stride > 0) ts_stride / 2 else 0;
+        // All-one-plane pack: every slot is a one-plane record at full stride, spread over W0/W1/W3 like the
+        // two-plane pool (three ~2 GB buffers instead of the single ~2 GB W2), and no half-stride pool.
+        const w_stride_p1: u32 = if (ts_stride > 0 and !all_one_plane) ts_stride / 2 else 0;
         const gate_s: u32 = mi * (d / 16);
         const up_s: u32 = gate_s;
         const down_s: u32 = d * (mi / 16);
@@ -1633,15 +1636,12 @@ const ExpertCache = struct {
             // Split cache_mb into 89% 2-plane full slots (b_w0 + b_w1 + b_w3, hot experts) and
             // 11% 1-plane half slots (b_w2, matching the model's exact 80/20 slot ratio!).
             const total_bytes: usize = cache_mb * 1024 * 1024;
-            // A pack with no two-plane experts keeps only a token two-plane pool and gives the rest to one-plane slots.
-            const p2_target: usize = if (all_one_plane) 0 else (total_bytes * 89) / 100;
+            const p2_target: usize = (total_bytes * 89) / 100;
             const want_p2: u32 = @intCast(@max(@as(usize, 16), p2_target / per_slot));
             slots_p2 = @min(want_p2, max_slots_p2);
             const used_p2: usize = @as(usize, slots_p2) * per_slot;
             const rem_bytes: usize = if (total_bytes > used_p2) total_bytes - used_p2 else 0;
-            const p1_ssbo_cap: u32 = @intCast((@as(usize, 2040) * 1024 * 1024) / w_stride_p1);
-            // One b_w2 buffer holds the one-plane pool, so it is capped at about 2 GB (~3,100 slots of 672 KB).
-            const max_p1_ssbo: u32 = if (all_one_plane) p1_ssbo_cap else @min(@as(u32, 2200), p1_ssbo_cap);
+            const max_p1_ssbo: u32 = @min(@as(u32, 2200), @as(u32, @intCast((@as(usize, 2040) * 1024 * 1024) / w_stride_p1)));
             const per_slot_p1: usize = @as(usize, w_stride_p1) + @as(usize, s_stride) + 12;
             const want_p1: u32 = @intCast(@max(@as(usize, 16), rem_bytes / per_slot_p1));
             slots_p1 = @min(want_p1, max_p1_ssbo);
