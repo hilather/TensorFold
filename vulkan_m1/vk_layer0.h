@@ -65,7 +65,13 @@ enum {
     VK_PIPE_TS_ROT_F32 = 59,
     VK_PIPE_TS_GATE_UP_M2 = 60,
     VK_PIPE_TS_DOWN_M2 = 61,
-    VK_PIPE_COUNT = 62
+    VK_PIPE_TS_GATE_UP_MB = 62,
+    VK_PIPE_TS_DOWN_MB = 63,
+    VK_PIPE_GDN_FRONT_SPEC = 64,
+    VK_PIPE_GDN_RECUR_SPEC = 65,
+    VK_PIPE_PLE_CONV_SPEC = 66,
+    VK_PIPE_TS_CHAIN_PLAN_M2 = 67,
+    VK_PIPE_COUNT = 68
 };
 
 typedef struct TfVkSpv {
@@ -87,13 +93,22 @@ int32_t tf_vk_l0_make_set_ranged(void *ctx, uint32_t pipe_id, const int32_t *buf
                                  const uint64_t *offsets, const uint64_t *ranges, uint32_t count);
 
 int tf_vk_l0_begin(void *ctx);
+int tf_vk_l0_begin_aux(void *ctx);
+int tf_vk_l0_submit_aux(void *ctx);
 void tf_vk_l0_dispatch(void *ctx, uint32_t pipe_id, int32_t set_id,
                        const void *pc, uint32_t pc_bytes,
                        uint32_t gx, uint32_t gy, uint32_t gz);
 void tf_vk_l0_dispatch_nb(void *ctx, uint32_t pipe_id, int32_t set_id,
                           const void *pc, uint32_t pc_bytes,
                           uint32_t gx, uint32_t gy, uint32_t gz);
+void tf_vk_l0_dispatch_ind_nb(void *ctx, uint32_t pipe_id, int32_t set_id,
+                              const void *pc, uint32_t pc_bytes,
+                              int32_t ind_buf_id, uint64_t ind_off);
+void tf_vk_l0_dispatch_ind(void *ctx, uint32_t pipe_id, int32_t set_id,
+                           const void *pc, uint32_t pc_bytes,
+                           int32_t ind_buf_id, uint64_t ind_off);
 void tf_vk_l0_barrier(void *ctx);
+void tf_vk_l0_barrier_ind(void *ctx);
 int tf_vk_l0_submit_wait(void *ctx);
 int tf_vk_l0_submit_async(void *ctx);
 int tf_vk_l0_wait(void *ctx);

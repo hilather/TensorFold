@@ -2,10 +2,7 @@
 #include "common.glsl"
 
 // Batch-2 (M=2) GDN Part 1 with 2-bank state rollback (zero-copy accept/reject).
-// CONV holds 2 banks of [3 * ch]:
-//   - bank[cur_bank] starts with S_0 = (c0, c1, c2) -> updated in-place to S_1 = (c1, c2, x0) (token 0 is always committed).
-//   - bank[1 - cur_bank] receives speculative S_2 = (c2, x0, x1).
-// On draft accept: flip cur_bank ^= 1. On draft reject: keep cur_bank unchanged.
+// Uses subgroup reduction for L2 norm (replaces 128-iter shared-mem loop).
 // Dispatch: (ch / 128, 1, 1) with 128 threads/group.
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
@@ -22,8 +19,8 @@ layout(push_constant) uniform PC {
     uint x_stride;  // element stride between token 0 and token 1 in X
 } pc;
 
-shared float sh_sq0[128];
-shared float sh_sq1[128];
+shared float sh_sq0[4];
+shared float sh_sq1[4];
 
 void main() {
     uint tid = gl_LocalInvocationID.x; // 0..127
@@ -60,15 +57,17 @@ void main() {
     CONV[alt_off + 2u * ch + i] = x1;
 
     if (blk < 2u * pc.keys) {
-        sh_sq0[tid] = val0 * val0;
-        sh_sq1[tid] = val1 * val1;
-        barrier();
-        float ss0 = 0.0;
-        float ss1 = 0.0;
-        for (uint d = 0u; d < 128u; ++d) {
-            ss0 += sh_sq0[d];
-            ss1 += sh_sq1[d];
+        uint lane = tid & 31u;
+        uint warp = tid >> 5u;
+        float s0 = xor_reduce32(val0 * val0);
+        float s1 = xor_reduce32(val1 * val1);
+        if (lane == 0u) {
+            sh_sq0[warp] = s0;
+            sh_sq1[warp] = s1;
         }
+        barrier();
+        float ss0 = (sh_sq0[0] + sh_sq0[1]) + (sh_sq0[2] + sh_sq0[3]);
+        float ss1 = (sh_sq1[0] + sh_sq1[1]) + (sh_sq1[2] + sh_sq1[3]);
         float inv0 = 1.0 / sqrt(ss0 + 1e-6);
         float inv1 = 1.0 / sqrt(ss1 + 1e-6);
         if (blk < pc.keys) {

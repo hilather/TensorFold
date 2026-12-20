@@ -1,0 +1,64 @@
+#version 450
+#include "common.glsl"
+
+// Speculative M<=4 PLE depthwise dilated conv + residual add with 5-bank tail ring [0..4] (ZERO rollback math!).
+// Reads pre-step tail from conv_bank, runs m = 0..n_tok-1, writes post-token-m tail to (conv_bank + m + 1) % 5.
+// Dispatch: ((wide + 255) / 256, 1, 1) with 256 threads/group.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer TailBuf { uint16_t TAIL[]; };               // [5 * tail_rows * wide]
+layout(set = 0, binding = 1) readonly buffer NormedBuf { uint16_t NORMED[]; }; // [n_tok * wide]
+layout(set = 0, binding = 2) readonly buffer CwBuf { float CW[]; };            // [wide * taps]
+layout(set = 0, binding = 3) readonly buffer GatedBuf { uint16_t GATED[]; };   // [n_tok * wide]
+layout(set = 0, binding = 4) buffer HBuf { uint16_t H[]; };                    // [n_tok * wide]
+
+layout(push_constant) uniform PC {
+    uint wide;      // 8192
+    uint taps;      // 4
+    uint dil;       // 3
+    uint conv_bank; // 0..4
+    uint n_tok;     // 2..4
+} pc;
+
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    if (c >= pc.wide) return;
+    uint tail_rows = (pc.taps - 1u) * pc.dil; // 9 (<= 12)
+    uint bank_elems = tail_rows * pc.wide;
+    uint cur_off = pc.conv_bank * bank_elems;
+
+    uint16_t tbuf[12];
+    for (uint r = 0u; r < tail_rows; ++r) {
+        tbuf[r] = TAIL[cur_off + r * pc.wide + c];
+    }
+
+    float cw[4];
+    for (uint j = 0u; j < pc.taps; ++j) {
+        cw[j] = CW[c * pc.taps + j];
+    }
+
+    for (uint m = 0u; m < pc.n_tok; ++m) {
+        uint idx = m * pc.wide + c;
+        uint16_t nm = NORMED[idx];
+        float y = 0.0;
+        for (uint j = 0u; j < pc.taps; ++j) {
+            uint row = pc.dil * j;
+            float xv = (row < tail_rows) ? bf(tbuf[row]) : bf(nm);
+            y = fma(cw[j], xv, y);
+        }
+        float silu_y = cut(tf_silu(cut(y)));
+        H[idx] = to_bf16(bf(H[idx]) + cut(bf(GATED[idx]) + silu_y));
+
+        for (uint r = 0u; r + 1u < tail_rows; ++r) {
+            tbuf[r] = tbuf[r + 1u];
+        }
+        tbuf[tail_rows - 1u] = nm;
+
+        uint nb = pc.conv_bank + m + 1u;
+        if (nb >= 5u) nb -= 5u;
+        uint dst_off = nb * bank_elems;
+        for (uint r = 0u; r < tail_rows; ++r) {
+            TAIL[dst_off + r * pc.wide + c] = tbuf[r];
+        }
+    }
+}

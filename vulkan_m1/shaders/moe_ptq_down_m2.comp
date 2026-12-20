@@ -1,9 +1,8 @@
 #version 450
 #include "common.glsl"
 
-// Ternary-plane cached MoE down_proj for a token pair: YS[row][c] = down_c . hr[row] for row s0 (position 0) and
-// topk + s1 (position 1) of each unique expert, one weight read for both. X: rotated SiLU products, FP32
-// [2*topk][k]. UNION and SINFO as moe_ptq_gate_up_m2. BF16 out, the layout moe_combine_shared_m2 reads.
+// Ternary-plane cached MoE down_proj for a token pair (or one position).
+// X: rotated SiLU products, FP32 [2*topk][k]. UNION and SINFO as moe_ptq_gate_up_m2. BF16 out.
 // Dispatch: (ceil(n / 8), n_uniq, 1) with 64 threads; each 32-lane half takes four rows.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -13,6 +12,8 @@ layout(set = 0, binding = 2) readonly buffer WBuf1 { uint W1[]; };
 layout(set = 0, binding = 3) readonly buffer UnionBuf { uvec4 UNION[]; };
 layout(set = 0, binding = 4) readonly buffer SInfoBuf { uint SINFO[]; };
 layout(set = 0, binding = 5) writeonly buffer OutBuf { uint16_t YS[]; };
+layout(set = 0, binding = 6) readonly buffer WBuf2 { uint W2[]; };
+layout(set = 0, binding = 7) readonly buffer WBuf3 { uint W3[]; };
 
 layout(push_constant) uniform PC {
     uint n_uniq;
@@ -21,8 +22,6 @@ layout(push_constant) uniform PC {
     uint k;  // d_ff (at most 2048)
 } pc;
 
-bool g_hi;
-uint W(uint i) { return g_hi ? W1[i] : W0[i]; }
 vec4 XV(uint i) { return X4[i]; }
 
 #include "ts_m2_common.glsl"
@@ -36,11 +35,10 @@ void main() {
     bool has1 = ent.z != 0xffffffffu;
     uint r0 = ent.y, r1 = pc.topk + ent.z;
     uint info = SINFO[ent.x];
-    g_hi = (info & 0x80000000u) != 0u;
+    uint buf_id = (((info >> 29u) & 1u) << 1u) | ((info >> 31u) & 1u);
     uint planes = ((info >> 30u) & 1u) + 1u;
     uint nb = pc.k >> 7u;
-    // gate_up rows: 2 * d_ff rows of d_model weights; down rows follow.
-    uint base = (info & 0x3fffffffu) + 2u * pc.k * (pc.n >> 7u) * 7u * planes;
+    uint base = (info & 0x1fffffffu) + 2u * pc.k * (pc.n >> 7u) * 7u * planes;
     uint lane = t & 31u;
     uint c0 = (gl_WorkGroupID.x * 2u + (t >> 5u)) * 4u;
     if (c0 >= pc.n) return;
@@ -50,19 +48,28 @@ void main() {
     LaneMap m = lane_map(lane);
     uint row_words = nb * 7u * planes;
     vec4 ra, rb;
-    rows4_dot(uvec4(base) + cs * row_words, nb, planes, has0 && has1, m, lane, xa4, xb4, ra, rb);
     bool two = has0 && has1;
-    for (uint q = 0u; q < 4u; ++q) {
-        ra[q] = xor_reduce32(ra[q]);
-        if (two) rb[q] = xor_reduce32(rb[q]);
+    rows4_dot(uvec4(base) + cs * row_words, nb, planes, buf_id, two, m, lane, xa4, xb4, ra, rb);
+    ra.x = xor_reduce32(ra.x); ra.y = xor_reduce32(ra.y);
+    ra.z = xor_reduce32(ra.z); ra.w = xor_reduce32(ra.w);
+    if (two) {
+        rb.x = xor_reduce32(rb.x); rb.y = xor_reduce32(rb.y);
+        rb.z = xor_reduce32(rb.z); rb.w = xor_reduce32(rb.w);
+    } else {
+        rb = ra;
     }
-    // One position: its input was read as input a (xa4 = xb4 when only position 1 uses the expert).
-    if (!two) rb = ra;
     if (lane == 0u) {
-        for (uint q = 0u; q < 4u; ++q) {
-            if (c0 + q >= pc.n) break;
-            if (has0) YS[r0 * pc.n + c0 + q] = to_bf16(ra[q]);
-            if (has1) YS[r1 * pc.n + c0 + q] = to_bf16(rb[q]);
+        if (has0) {
+            YS[r0 * pc.n + c0] = to_bf16(ra.x);
+            if (c0 + 1u < pc.n) YS[r0 * pc.n + c0 + 1u] = to_bf16(ra.y);
+            if (c0 + 2u < pc.n) YS[r0 * pc.n + c0 + 2u] = to_bf16(ra.z);
+            if (c0 + 3u < pc.n) YS[r0 * pc.n + c0 + 3u] = to_bf16(ra.w);
+        }
+        if (has1) {
+            YS[r1 * pc.n + c0] = to_bf16(rb.x);
+            if (c0 + 1u < pc.n) YS[r1 * pc.n + c0 + 1u] = to_bf16(rb.y);
+            if (c0 + 2u < pc.n) YS[r1 * pc.n + c0 + 2u] = to_bf16(rb.z);
+            if (c0 + 3u < pc.n) YS[r1 * pc.n + c0 + 3u] = to_bf16(rb.w);
         }
     }
 }

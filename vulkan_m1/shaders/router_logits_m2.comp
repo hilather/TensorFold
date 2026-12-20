@@ -2,14 +2,14 @@
 #include "common.glsl"
 
 // Fused M=2 parallel multi-WG FP32 router_logits (256 experts + 1 shared gate, BF16 weights).
-// Reads BF16 router weights ONCE for both tok0 and tok1! 100% bit-identical to 2x router_logits.
+// Vectorized uvec4 (8x bf16) loads: 4x fewer memory instructions.
 // Dispatch: ((experts + 1 + 1) / 2, 1, 1) = (129, 1, 1) with 64 threads/group.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
-layout(set = 0, binding = 0) readonly buffer XBuf { uint X2[]; };       // [2 * K/2] packed 2x bf16
-layout(set = 0, binding = 1) readonly buffer RwBuf { uint RW2[]; };     // [256 * K/2]
-layout(set = 0, binding = 2) readonly buffer GwBuf { uint GW2[]; };     // [K/2]
-layout(set = 0, binding = 3) writeonly buffer LogBuf { float LOGS[]; }; // [2 * out_stride]
+layout(set = 0, binding = 0) readonly buffer XBuf { uvec4 X8[]; };       // [2 * K/8] packed 8x bf16
+layout(set = 0, binding = 1) readonly buffer RwBuf { uvec4 RW8[]; };     // [256 * K/8]
+layout(set = 0, binding = 2) readonly buffer GwBuf { uvec4 GW8[]; };     // [K/8]
+layout(set = 0, binding = 3) writeonly buffer LogBuf { float LOGS[]; };  // [2 * out_stride]
 
 layout(push_constant) uniform PC {
     uint k;          // 2048
@@ -23,33 +23,61 @@ void main() {
     uint col = gl_WorkGroupID.x * 2u + warp;
     if (col > pc.experts) return;
 
-    uint k2 = pc.k >> 1u;
+    uint k8 = pc.k >> 3u;
     float acc0 = 0.0;
     float acc1 = 0.0;
     if (col < pc.experts) {
-        uint base = col * k2;
-        for (uint i = lane; i < k2; i += 32u) {
-            uint wv = RW2[base + i];
-            float w0 = uintBitsToFloat((wv & 0xffffu) << 16u);
-            float w1 = uintBitsToFloat(wv & 0xffff0000u);
-            uint xv0 = X2[i];
-            acc0 = fma(uintBitsToFloat((xv0 & 0xffffu) << 16u), w0, acc0);
-            acc0 = fma(uintBitsToFloat(xv0 & 0xffff0000u), w1, acc0);
-            uint xv1 = X2[k2 + i];
-            acc1 = fma(uintBitsToFloat((xv1 & 0xffffu) << 16u), w0, acc1);
-            acc1 = fma(uintBitsToFloat(xv1 & 0xffff0000u), w1, acc1);
+        uint base = col * k8;
+        for (uint i = lane; i < k8; i += 32u) {
+            uvec4 wv = RW8[base + i];
+            uvec4 xv0 = X8[i];
+            uvec4 xv1 = X8[k8 + i];
+            float w0 = uintBitsToFloat((wv.x & 0xffffu) << 16u), w1 = uintBitsToFloat(wv.x & 0xffff0000u);
+            float w2 = uintBitsToFloat((wv.y & 0xffffu) << 16u), w3 = uintBitsToFloat(wv.y & 0xffff0000u);
+            float w4 = uintBitsToFloat((wv.z & 0xffffu) << 16u), w5 = uintBitsToFloat(wv.z & 0xffff0000u);
+            float w6 = uintBitsToFloat((wv.w & 0xffffu) << 16u), w7 = uintBitsToFloat(wv.w & 0xffff0000u);
+            acc0 = fma(uintBitsToFloat((xv0.x & 0xffffu) << 16u), w0, acc0);
+            acc0 = fma(uintBitsToFloat(xv0.x & 0xffff0000u), w1, acc0);
+            acc0 = fma(uintBitsToFloat((xv0.y & 0xffffu) << 16u), w2, acc0);
+            acc0 = fma(uintBitsToFloat(xv0.y & 0xffff0000u), w3, acc0);
+            acc0 = fma(uintBitsToFloat((xv0.z & 0xffffu) << 16u), w4, acc0);
+            acc0 = fma(uintBitsToFloat(xv0.z & 0xffff0000u), w5, acc0);
+            acc0 = fma(uintBitsToFloat((xv0.w & 0xffffu) << 16u), w6, acc0);
+            acc0 = fma(uintBitsToFloat(xv0.w & 0xffff0000u), w7, acc0);
+            acc1 = fma(uintBitsToFloat((xv1.x & 0xffffu) << 16u), w0, acc1);
+            acc1 = fma(uintBitsToFloat(xv1.x & 0xffff0000u), w1, acc1);
+            acc1 = fma(uintBitsToFloat((xv1.y & 0xffffu) << 16u), w2, acc1);
+            acc1 = fma(uintBitsToFloat(xv1.y & 0xffff0000u), w3, acc1);
+            acc1 = fma(uintBitsToFloat((xv1.z & 0xffffu) << 16u), w4, acc1);
+            acc1 = fma(uintBitsToFloat(xv1.z & 0xffff0000u), w5, acc1);
+            acc1 = fma(uintBitsToFloat((xv1.w & 0xffffu) << 16u), w6, acc1);
+            acc1 = fma(uintBitsToFloat(xv1.w & 0xffff0000u), w7, acc1);
         }
     } else {
-        for (uint i = lane; i < k2; i += 32u) {
-            uint wv = GW2[i];
-            float w0 = uintBitsToFloat((wv & 0xffffu) << 16u);
-            float w1 = uintBitsToFloat(wv & 0xffff0000u);
-            uint xv0 = X2[i];
-            acc0 = fma(uintBitsToFloat((xv0 & 0xffffu) << 16u), w0, acc0);
-            acc0 = fma(uintBitsToFloat(xv0 & 0xffff0000u), w1, acc0);
-            uint xv1 = X2[k2 + i];
-            acc1 = fma(uintBitsToFloat((xv1 & 0xffffu) << 16u), w0, acc1);
-            acc1 = fma(uintBitsToFloat(xv1 & 0xffff0000u), w1, acc1);
+        for (uint i = lane; i < k8; i += 32u) {
+            uvec4 wv = GW8[i];
+            uvec4 xv0 = X8[i];
+            uvec4 xv1 = X8[k8 + i];
+            float w0 = uintBitsToFloat((wv.x & 0xffffu) << 16u), w1 = uintBitsToFloat(wv.x & 0xffff0000u);
+            float w2 = uintBitsToFloat((wv.y & 0xffffu) << 16u), w3 = uintBitsToFloat(wv.y & 0xffff0000u);
+            float w4 = uintBitsToFloat((wv.z & 0xffffu) << 16u), w5 = uintBitsToFloat(wv.z & 0xffff0000u);
+            float w6 = uintBitsToFloat((wv.w & 0xffffu) << 16u), w7 = uintBitsToFloat(wv.w & 0xffff0000u);
+            acc0 = fma(uintBitsToFloat((xv0.x & 0xffffu) << 16u), w0, acc0);
+            acc0 = fma(uintBitsToFloat(xv0.x & 0xffff0000u), w1, acc0);
+            acc0 = fma(uintBitsToFloat((xv0.y & 0xffffu) << 16u), w2, acc0);
+            acc0 = fma(uintBitsToFloat(xv0.y & 0xffff0000u), w3, acc0);
+            acc0 = fma(uintBitsToFloat((xv0.z & 0xffffu) << 16u), w4, acc0);
+            acc0 = fma(uintBitsToFloat(xv0.z & 0xffff0000u), w5, acc0);
+            acc0 = fma(uintBitsToFloat((xv0.w & 0xffffu) << 16u), w6, acc0);
+            acc0 = fma(uintBitsToFloat(xv0.w & 0xffff0000u), w7, acc0);
+            acc1 = fma(uintBitsToFloat((xv1.x & 0xffffu) << 16u), w0, acc1);
+            acc1 = fma(uintBitsToFloat(xv1.x & 0xffff0000u), w1, acc1);
+            acc1 = fma(uintBitsToFloat((xv1.y & 0xffffu) << 16u), w2, acc1);
+            acc1 = fma(uintBitsToFloat(xv1.y & 0xffff0000u), w3, acc1);
+            acc1 = fma(uintBitsToFloat((xv1.z & 0xffffu) << 16u), w4, acc1);
+            acc1 = fma(uintBitsToFloat(xv1.z & 0xffff0000u), w5, acc1);
+            acc1 = fma(uintBitsToFloat((xv1.w & 0xffffu) << 16u), w6, acc1);
+            acc1 = fma(uintBitsToFloat(xv1.w & 0xffff0000u), w7, acc1);
         }
     }
     float sum0 = xor_reduce32(acc0);

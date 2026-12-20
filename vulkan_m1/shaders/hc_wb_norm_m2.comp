@@ -1,15 +1,16 @@
 #version 450
 #include "common.glsl"
 
-// Parallel M=2 fused optional in-place writeback + HC RMSNorm (Adreno 840).
-// Dispatch: (streams, 2, 1) = (4, 2, 1) with 256 threads/group -> 8x parallel, 1 barrier instead of 64!
+// Vectorized M=2/M<=4 fused optional in-place writeback + HC RMSNorm (Adreno 840).
+// Uses coalesced 16-byte uvec4 (8x bf16) loads/stores and vec4 NW4 loads (8x fewer memory ops, zero local arrays!).
+// Dispatch: (streams, n_tok, 1) with 256 threads/group. Requires hidden % 2048 == 0 (or hidden % 8 == 0).
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
-layout(set = 0, binding = 0) buffer HBuf { uint16_t H[]; };
-layout(set = 0, binding = 1) readonly buffer BrBuf { uint16_t BR[]; };
+layout(set = 0, binding = 0) buffer HBuf { uvec4 H8[]; };
+layout(set = 0, binding = 1) readonly buffer BrBuf { uvec4 BR8[]; };
 layout(set = 0, binding = 2) readonly buffer InjBuf { uint16_t INJ[]; };
-layout(set = 0, binding = 3) readonly buffer NwBuf { float NW[]; };
-layout(set = 0, binding = 4) writeonly buffer OutBuf { uint16_t OUT[]; };
+layout(set = 0, binding = 3) readonly buffer NwBuf { vec4 NW4[]; };
+layout(set = 0, binding = 4) writeonly buffer OutBuf { uvec4 OUT8[]; };
 
 layout(push_constant) uniform PC {
     uint hidden;     // 2048
@@ -23,6 +24,10 @@ layout(push_constant) uniform PC {
 
 shared float warp_part[8];
 
+uint pack2_bf16(float a, float b) {
+    return uint(to_bf16(a)) | (uint(to_bf16(b)) << 16u);
+}
+
 void main() {
     uint tid = gl_LocalInvocationID.x; // 0..255
     uint lane = tid & 31u;
@@ -32,40 +37,119 @@ void main() {
     uint D = pc.hidden;
     uint S = pc.streams;
     if (s >= S) return;
-    uint W = S * D;
-    uint nt = D >> 8u;                 // 8 blocks of 256
+    uint D8 = D >> 3u;
+    uint W8 = S * D8;
 
-    uint h_tok = tok * W + s * D;
-    uint br_tok = tok * D;
-    uint nw_base = s * D;
-    float iv = pc.do_wb != 0u ? bf(INJ[tok * pc.inj_stride + s]) : 0.0;
+    uint h8_base = tok * W8 + s * D8;
+    uint br8_base = tok * D8;
+    uint nw4_base = s * (D >> 2u);
+    bool do_wb = (pc.do_wb != 0u);
+    bool round_hf = (pc.round_hf != 0u);
+    float iv = do_wb ? bf(INJ[tok * pc.inj_stride + s]) : 0.0;
 
-    float local_ss = 0.0;
-    uint16_t cached[8];
-    for (uint blk = 0u; blk < nt; ++blk) {
-        uint j = (blk << 8u) + tid;
-        uint16_t hbits = H[h_tok + j];
-        if (pc.do_wb != 0u) {
-            float hv = bf(hbits);
-            float bv = bf(BR[br_tok + j]);
-            float res = pc.round_hf != 0u ? (hv + cut(bv * iv)) : fma(bv, iv, hv);
-            hbits = to_bf16(res);
-            H[h_tok + j] = hbits;
+    if (D == 2048u) {
+        uvec4 hv = H8[h8_base + tid];
+        float c0 = uintBitsToFloat((hv.x & 0xffffu) << 16u), c1 = uintBitsToFloat(hv.x & 0xffff0000u);
+        float c2 = uintBitsToFloat((hv.y & 0xffffu) << 16u), c3 = uintBitsToFloat(hv.y & 0xffff0000u);
+        float c4 = uintBitsToFloat((hv.z & 0xffffu) << 16u), c5 = uintBitsToFloat(hv.z & 0xffff0000u);
+        float c6 = uintBitsToFloat((hv.w & 0xffffu) << 16u), c7 = uintBitsToFloat(hv.w & 0xffff0000u);
+
+        if (do_wb) {
+            uvec4 bv = BR8[br8_base + tid];
+            float b0 = uintBitsToFloat((bv.x & 0xffffu) << 16u), b1 = uintBitsToFloat(bv.x & 0xffff0000u);
+            float b2 = uintBitsToFloat((bv.y & 0xffffu) << 16u), b3 = uintBitsToFloat(bv.y & 0xffff0000u);
+            float b4 = uintBitsToFloat((bv.z & 0xffffu) << 16u), b5 = uintBitsToFloat(bv.z & 0xffff0000u);
+            float b6 = uintBitsToFloat((bv.w & 0xffffu) << 16u), b7 = uintBitsToFloat(bv.w & 0xffff0000u);
+            if (round_hf) {
+                c0 = bf(to_bf16(c0 + cut(b0 * iv))); c1 = bf(to_bf16(c1 + cut(b1 * iv)));
+                c2 = bf(to_bf16(c2 + cut(b2 * iv))); c3 = bf(to_bf16(c3 + cut(b3 * iv)));
+                c4 = bf(to_bf16(c4 + cut(b4 * iv))); c5 = bf(to_bf16(c5 + cut(b5 * iv)));
+                c6 = bf(to_bf16(c6 + cut(b6 * iv))); c7 = bf(to_bf16(c7 + cut(b7 * iv)));
+            } else {
+                c0 = bf(to_bf16(fma(b0, iv, c0))); c1 = bf(to_bf16(fma(b1, iv, c1)));
+                c2 = bf(to_bf16(fma(b2, iv, c2))); c3 = bf(to_bf16(fma(b3, iv, c3)));
+                c4 = bf(to_bf16(fma(b4, iv, c4))); c5 = bf(to_bf16(fma(b5, iv, c5)));
+                c6 = bf(to_bf16(fma(b6, iv, c6))); c7 = bf(to_bf16(fma(b7, iv, c7)));
+            }
+            H8[h8_base + tid] = uvec4(
+                (floatBitsToUint(c0) >> 16u) | floatBitsToUint(c1),
+                (floatBitsToUint(c2) >> 16u) | floatBitsToUint(c3),
+                (floatBitsToUint(c4) >> 16u) | floatBitsToUint(c5),
+                (floatBitsToUint(c6) >> 16u) | floatBitsToUint(c7)
+            );
         }
-        cached[blk] = hbits;
-        float v = bf(hbits);
-        local_ss = fma(v, v, local_ss);
+
+        float local_ss = fma(c7, c7, fma(c6, c6, fma(c5, c5, fma(c4, c4, fma(c3, c3, fma(c2, c2, fma(c1, c1, c0 * c0)))))));
+        float p = xor_reduce32(local_ss);
+        if (lane == 0u) warp_part[warp] = p;
+        barrier();
+        float total = ((warp_part[0] + warp_part[1]) + (warp_part[2] + warp_part[3]))
+                    + ((warp_part[4] + warp_part[5]) + (warp_part[6] + warp_part[7]));
+        float inv = 1.0 / sqrt(total / 2048.0 + pc.eps);
+
+        vec4 nw0 = NW4[nw4_base + (tid << 1u)];
+        vec4 nw1 = NW4[nw4_base + (tid << 1u) + 1u];
+        OUT8[h8_base + tid] = uvec4(
+            pack2_bf16((c0 * inv) * nw0.x, (c1 * inv) * nw0.y),
+            pack2_bf16((c2 * inv) * nw0.z, (c3 * inv) * nw0.w),
+            pack2_bf16((c4 * inv) * nw1.x, (c5 * inv) * nw1.y),
+            pack2_bf16((c6 * inv) * nw1.z, (c7 * inv) * nw1.w)
+        );
+        return;
     }
 
+    float local_ss = 0.0;
+    for (uint idx = tid; idx < D8; idx += 256u) {
+        uvec4 hv = H8[h8_base + idx];
+        float c0 = uintBitsToFloat((hv.x & 0xffffu) << 16u), c1 = uintBitsToFloat(hv.x & 0xffff0000u);
+        float c2 = uintBitsToFloat((hv.y & 0xffffu) << 16u), c3 = uintBitsToFloat(hv.y & 0xffff0000u);
+        float c4 = uintBitsToFloat((hv.z & 0xffffu) << 16u), c5 = uintBitsToFloat(hv.z & 0xffff0000u);
+        float c6 = uintBitsToFloat((hv.w & 0xffffu) << 16u), c7 = uintBitsToFloat(hv.w & 0xffff0000u);
+        if (do_wb) {
+            uvec4 bv = BR8[br8_base + idx];
+            float b0 = uintBitsToFloat((bv.x & 0xffffu) << 16u), b1 = uintBitsToFloat(bv.x & 0xffff0000u);
+            float b2 = uintBitsToFloat((bv.y & 0xffffu) << 16u), b3 = uintBitsToFloat(bv.y & 0xffff0000u);
+            float b4 = uintBitsToFloat((bv.z & 0xffffu) << 16u), b5 = uintBitsToFloat(bv.z & 0xffff0000u);
+            float b6 = uintBitsToFloat((bv.w & 0xffffu) << 16u), b7 = uintBitsToFloat(bv.w & 0xffff0000u);
+            if (round_hf) {
+                c0 = bf(to_bf16(c0 + cut(b0 * iv))); c1 = bf(to_bf16(c1 + cut(b1 * iv)));
+                c2 = bf(to_bf16(c2 + cut(b2 * iv))); c3 = bf(to_bf16(c3 + cut(b3 * iv)));
+                c4 = bf(to_bf16(c4 + cut(b4 * iv))); c5 = bf(to_bf16(c5 + cut(b5 * iv)));
+                c6 = bf(to_bf16(c6 + cut(b6 * iv))); c7 = bf(to_bf16(c7 + cut(b7 * iv)));
+            } else {
+                c0 = bf(to_bf16(fma(b0, iv, c0))); c1 = bf(to_bf16(fma(b1, iv, c1)));
+                c2 = bf(to_bf16(fma(b2, iv, c2))); c3 = bf(to_bf16(fma(b3, iv, c3)));
+                c4 = bf(to_bf16(fma(b4, iv, c4))); c5 = bf(to_bf16(fma(b5, iv, c5)));
+                c6 = bf(to_bf16(fma(b6, iv, c6))); c7 = bf(to_bf16(fma(b7, iv, c7)));
+            }
+            H8[h8_base + idx] = uvec4(
+                (floatBitsToUint(c0) >> 16u) | floatBitsToUint(c1),
+                (floatBitsToUint(c2) >> 16u) | floatBitsToUint(c3),
+                (floatBitsToUint(c4) >> 16u) | floatBitsToUint(c5),
+                (floatBitsToUint(c6) >> 16u) | floatBitsToUint(c7)
+            );
+        }
+        local_ss = fma(c7, c7, fma(c6, c6, fma(c5, c5, fma(c4, c4, fma(c3, c3, fma(c2, c2, fma(c1, c1, fma(c0, c0, local_ss))))))));
+    }
     float p = xor_reduce32(local_ss);
     if (lane == 0u) warp_part[warp] = p;
     barrier();
-    float total = 0.0;
-    for (uint w = 0u; w < 8u; ++w) total += warp_part[w];
+    float total = ((warp_part[0] + warp_part[1]) + (warp_part[2] + warp_part[3]))
+                + ((warp_part[4] + warp_part[5]) + (warp_part[6] + warp_part[7]));
     float inv = 1.0 / sqrt(total / float(D) + pc.eps);
-
-    for (uint blk = 0u; blk < nt; ++blk) {
-        uint j = (blk << 8u) + tid;
-        OUT[h_tok + j] = to_bf16((bf(cached[blk]) * inv) * NW[nw_base + j]);
+    for (uint idx = tid; idx < D8; idx += 256u) {
+        uvec4 hv = H8[h8_base + idx];
+        float c0 = uintBitsToFloat((hv.x & 0xffffu) << 16u), c1 = uintBitsToFloat(hv.x & 0xffff0000u);
+        float c2 = uintBitsToFloat((hv.y & 0xffffu) << 16u), c3 = uintBitsToFloat(hv.y & 0xffff0000u);
+        float c4 = uintBitsToFloat((hv.z & 0xffffu) << 16u), c5 = uintBitsToFloat(hv.z & 0xffff0000u);
+        float c6 = uintBitsToFloat((hv.w & 0xffffu) << 16u), c7 = uintBitsToFloat(hv.w & 0xffff0000u);
+        vec4 nw0 = NW4[nw4_base + (idx << 1u)];
+        vec4 nw1 = NW4[nw4_base + (idx << 1u) + 1u];
+        OUT8[h8_base + idx] = uvec4(
+            pack2_bf16((c0 * inv) * nw0.x, (c1 * inv) * nw0.y),
+            pack2_bf16((c2 * inv) * nw0.z, (c3 * inv) * nw0.w),
+            pack2_bf16((c4 * inv) * nw1.x, (c5 * inv) * nw1.y),
+            pack2_bf16((c6 * inv) * nw1.z, (c7 * inv) * nw1.w)
+        );
     }
 }

@@ -47,6 +47,8 @@ cat > "$VK_OUT_DIR/chat_cli.c" <<'CLI'
 #include <string.h>
 #include <stdint.h>
 #include <stddef.h>
+#include <stdlib.h>
+#include <unistd.h>
 extern int tf_chat_generate_messages(const char*, const uint8_t*, size_t, void(*)(void*, const uint8_t*, size_t), void*);
 static size_t prev_len = 0;
 static void on_tok(void *opaque, const uint8_t *bytes, size_t n) {
@@ -59,7 +61,10 @@ static void on_tok(void *opaque, const uint8_t *bytes, size_t n) {
 }
 int main(int argc, char **argv) {
     if (argc < 3) { fprintf(stderr, "usage: fold8-vk-chat <model_dir> <messages_json> [messages_json_turn2]\n"); return 2; }
+    const char *td = getenv("TF_VK_TURN_DELAY_S");
+    unsigned turn_delay = (td && atoi(td) > 0) ? (unsigned)atoi(td) : 0u;
     for (int i = 2; i < argc; ++i) {
+        if (i > 2 && turn_delay > 0) sleep(turn_delay);
         prev_len = 0;
         fprintf(stderr, "\n=== TURN %d ===\n", i - 1);
         int rc = tf_chat_generate_messages(argv[1], (const uint8_t*)argv[i], strlen(argv[i]), on_tok, NULL);

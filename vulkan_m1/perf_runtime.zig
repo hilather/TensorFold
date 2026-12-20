@@ -281,8 +281,9 @@ pub fn selectTopHotExperts(
 
 /// Shared eviction victim selector used by both ExpertCache and host unit tests.
 /// Never returns a slot marked `pinned[i]` or `perm_pinned[i]` or listed in `prot`.
-pub fn pickEvictVictimLfu(
-    slots: usize,
+pub fn pickEvictVictimLfuRange(
+    lo: usize,
+    hi: usize,
     slot_key: []const i32,
     heat: []const u32,
     pinned: []const bool,
@@ -294,34 +295,59 @@ pub fn pickEvictVictimLfu(
     var best_heat: u64 = 0;
     var best_wait: u64 = 1;
     const groups: u64 = 41;
-    for (0..slots) |i| {
-        const si: i32 = @intCast(i);
-        if (pinned.len > i and pinned[i]) continue;
-        if (perm_pinned.len > i and perm_pinned[i]) continue;
-        var is_prot = false;
-        for (prot) |ps| if (ps == si) {
-            is_prot = true;
-            break;
-        };
-        if (is_prot) continue;
+    var wait_lut: [41]u64 = undefined;
+    for (0..41) |lk| {
+        wait_lut[lk] = groups + ((@as(u64, lk) + groups - here - 1) % groups) + 1;
+    }
+    const has_pin = pinned.len >= hi;
+    const has_perm = perm_pinned.len >= hi;
+    for (lo..hi) |i| {
+        if ((has_pin and pinned[i]) or (!has_pin and pinned.len > i and pinned[i])) continue;
+        if ((has_perm and perm_pinned[i]) or (!has_perm and perm_pinned.len > i and perm_pinned[i])) continue;
         const k = slot_key[i];
-        if (k < 0) return si;
+        const si: i32 = @intCast(i);
+        if (k < 0) {
+            var is_prot = false;
+            for (prot) |ps| if (ps == si) {
+                is_prot = true;
+                break;
+            };
+            if (!is_prot) return si;
+            continue;
+        }
         const ku: usize = @intCast(k);
         const h: u64 = heat[ku];
-        const lk: u64 = ku / 256;
-        const wait: u64 = groups + ((lk + groups - here - 1) % groups) + 1;
+        const lk: usize = ku >> 8;
+        const wait: u64 = if (lk < 41) wait_lut[lk] else groups + ((@as(u64, lk) + groups - here - 1) % groups) + 1;
         if (best < 0 or h * best_wait < best_heat * wait) {
+            var is_prot = false;
+            for (prot) |ps| if (ps == si) {
+                is_prot = true;
+                break;
+            };
+            if (is_prot) continue;
             best = si;
             best_heat = h;
             best_wait = wait;
         }
     }
     if (best >= 0) return best;
-    // Fallback: pick first slot not permanently pinned
-    for (0..slots) |i| {
+    for (lo..hi) |i| {
         if (!(perm_pinned.len > i and perm_pinned[i])) return @intCast(i);
     }
-    return 0;
+    return @intCast(lo);
+}
+
+pub fn pickEvictVictimLfu(
+    slots: usize,
+    slot_key: []const i32,
+    heat: []const u32,
+    pinned: []const bool,
+    perm_pinned: []const bool,
+    prot: []const i32,
+    here: u64,
+) i32 {
+    return pickEvictVictimLfuRange(0, slots, slot_key, heat, pinned, perm_pinned, prot, here);
 }
 
 // ---------- Host unit tests (5a, 5b, 5e) ----------

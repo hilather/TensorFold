@@ -1,11 +1,9 @@
 #version 450
 #include "common.glsl"
 
-// Ternary-plane cached MoE gate_proj + up_proj + SiLU for a token pair (the draft head's two positions), or one
-// position. X: rotated expert inputs, FP32 [2][k]. UNION[u] = (slot, slot0 or ~0, slot1 or ~0, -): each unique
-// expert of the pair is read once and applied to every position that picked it. SINFO[slot]: bits 0..29 the
-// slot's record word offset, bit 30 set for two planes, bit 31 picks W1 over W0.
-// H (FP32 [2*topk][n]) gets row s0 for position 0 and row topk + s1 for position 1, as moe_gate_up_silu_m2.
+// Ternary-plane cached MoE gate_proj + up_proj + SiLU for a token pair (or one position).
+// X: rotated expert inputs, FP32 [2][k]. UNION[u] = (slot, slot0 or ~0, slot1 or ~0, -).
+// SINFO[slot]: bits 0..28 record word offset, bit 29 picks W2 (1-plane pool), bit 30 two planes, bit 31 picks W1 over W0.
 // Dispatch: (ceil(n / 4), n_uniq, 1) with 64 threads; each 32-lane half takes two columns (gate and up rows).
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -15,6 +13,8 @@ layout(set = 0, binding = 2) readonly buffer WBuf1 { uint W1[]; };
 layout(set = 0, binding = 3) readonly buffer UnionBuf { uvec4 UNION[]; };
 layout(set = 0, binding = 4) readonly buffer SInfoBuf { uint SINFO[]; };
 layout(set = 0, binding = 5) writeonly buffer OutBuf { float H[]; };
+layout(set = 0, binding = 6) readonly buffer WBuf2 { uint W2[]; };
+layout(set = 0, binding = 7) readonly buffer WBuf3 { uint W3[]; };
 
 layout(push_constant) uniform PC {
     uint n_uniq;
@@ -23,8 +23,6 @@ layout(push_constant) uniform PC {
     uint k;  // d_model (at most 2048)
 } pc;
 
-bool g_hi;
-uint W(uint i) { return g_hi ? W1[i] : W0[i]; }
 vec4 XV(uint i) { return X4[i]; }
 
 #include "ts_m2_common.glsl"
@@ -37,9 +35,9 @@ void main() {
     bool has0 = ent.y != 0xffffffffu;
     bool has1 = ent.z != 0xffffffffu;
     uint info = SINFO[ent.x];
-    g_hi = (info & 0x80000000u) != 0u;
+    uint buf_id = (((info >> 29u) & 1u) << 1u) | ((info >> 31u) & 1u);
     uint planes = ((info >> 30u) & 1u) + 1u;
-    uint base = info & 0x3fffffffu;
+    uint base = info & 0x1fffffffu;
     uint nb = pc.k >> 7u;
     uint lane = t & 31u;
     uint c0 = (gl_WorkGroupID.x * 2u + (t >> 5u)) * 2u;
@@ -50,14 +48,16 @@ void main() {
     LaneMap m = lane_map(lane);
     uint row_words = nb * 7u * planes;
     vec4 ra, rb;
-    rows4_dot(uvec4(base) + uvec4(c0, c1, pc.n + c0, pc.n + c1) * row_words, nb, planes, has0 && has1, m, lane, xa4, xb4, ra, rb);
     bool two = has0 && has1;
-    for (uint q = 0u; q < 4u; ++q) {
-        ra[q] = xor_reduce32(ra[q]);
-        if (two) rb[q] = xor_reduce32(rb[q]);
+    rows4_dot(uvec4(base) + uvec4(c0, c1, pc.n + c0, pc.n + c1) * row_words, nb, planes, buf_id, two, m, lane, xa4, xb4, ra, rb);
+    ra.x = xor_reduce32(ra.x); ra.y = xor_reduce32(ra.y);
+    ra.z = xor_reduce32(ra.z); ra.w = xor_reduce32(ra.w);
+    if (two) {
+        rb.x = xor_reduce32(rb.x); rb.y = xor_reduce32(rb.y);
+        rb.z = xor_reduce32(rb.z); rb.w = xor_reduce32(rb.w);
+    } else {
+        rb = ra;
     }
-    // One position: its input was read as input a (xa4 = xb4 when only position 1 uses the expert).
-    if (!two) rb = ra;
     if (lane == 0u) {
         if (has0) {
             H[ent.y * pc.n + c0] = tf_silu(ra.x) * ra.z;

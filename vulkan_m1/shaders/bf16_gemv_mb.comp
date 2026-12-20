@@ -1,13 +1,13 @@
 #version 450
 #include "common.glsl"
 
-// Batched multi-token (BM <= 4) BF16 GEMM (for hc.inject [8192 -> 4]).
-// Reads BF16 weights ONCE per 4 tokens (bit-exact with bf16_gemv_m2.comp).
-// Dispatch: (N, (n_tok + 3) / 4, 1) with 32 threads per output column.
-layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+// Vectorized batched multi-token (BM <= 4) BF16 GEMM (hc.inject [8192 -> 4]) tuned for Adreno 840.
+// 256 threads/WG (4 full Adreno waves) with uvec4 (8x bf16) loads, single reduction at end!
+// Dispatch: (N, (n_tok + 3) / 4, 1) with 256 threads/group. Requires K % 8 == 0.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
-layout(set = 0, binding = 0) readonly buffer XBuf { uint16_t X[]; };
-layout(set = 0, binding = 1) readonly buffer WBuf { uint16_t W[]; };
+layout(set = 0, binding = 0) readonly buffer XBuf { uvec4 X8[]; };
+layout(set = 0, binding = 1) readonly buffer WBuf { uvec4 W8[]; };
 layout(set = 0, binding = 2) writeonly buffer YBuf { uint16_t Y[]; };
 
 layout(push_constant) uniform PC {
@@ -20,51 +20,91 @@ layout(push_constant) uniform PC {
     uint tok_off;
 } pc;
 
+shared vec4 sh_p[8];
+
 void main() {
-    uint lane = gl_LocalInvocationID.x;
+    uint tid = gl_LocalInvocationID.x;
     uint col = gl_WorkGroupID.x;
     uint loc0 = gl_WorkGroupID.y * 4u;
     if (col >= pc.n || loc0 >= pc.n_tok) return;
 
     uint cnt = min(4u, pc.n_tok - loc0);
     uint tok0 = pc.tok_off + loc0;
-    uint K = pc.k;
-    uint G = K >> 6u;
-    uint wbase = col * K;
-    uint xb0 = tok0 * K;
-    uint xb1 = (tok0 + 1u) * K;
-    uint xb2 = (tok0 + 2u) * K;
-    uint xb3 = (tok0 + 3u) * K;
+    uint K8 = pc.k >> 3u;
+    uint wbase = col * K8;
+    uint xb0 = tok0 * K8;
+    uint xb1 = (tok0 + 1u) * K8;
+    uint xb2 = (tok0 + 2u) * K8;
+    uint xb3 = (tok0 + 3u) * K8;
 
-    float tot0 = 0.0, tot1 = 0.0, tot2 = 0.0, tot3 = 0.0;
-    for (uint g = 0u; g < G; ++g) {
-        uint k0 = (g << 6u) + lane;
-        uint k1 = k0 + 32u;
-        float w0 = bf(W[wbase + k0]);
-        float w1 = bf(W[wbase + k1]);
-        tot0 += xor_reduce32(fma(bf(X[xb0 + k1]), w1, fma(bf(X[xb0 + k0]), w0, 0.0)));
-        if (cnt > 1u) tot1 += xor_reduce32(fma(bf(X[xb1 + k1]), w1, fma(bf(X[xb1 + k0]), w0, 0.0)));
-        if (cnt > 2u) tot2 += xor_reduce32(fma(bf(X[xb2 + k1]), w1, fma(bf(X[xb2 + k0]), w0, 0.0)));
-        if (cnt > 3u) tot3 += xor_reduce32(fma(bf(X[xb3 + k1]), w1, fma(bf(X[xb3 + k0]), w0, 0.0)));
-    }
-    if (lane == 0u) {
-        uint16_t r0 = to_bf16(tot0);
-        if (pc.act_mode == 2u) r0 = to_bf16(2.0 * cut(tf_sigmoid(cut(bf(r0) / float(pc.streams)))));
-        Y[tok0 * pc.y_stride + col] = r0;
+    vec4 acc = vec4(0.0);
+    for (uint i = tid; i < K8; i += 256u) {
+        uvec4 wv = W8[wbase + i];
+        float w0 = uintBitsToFloat((wv.x & 0xffffu) << 16u), w1 = uintBitsToFloat(wv.x & 0xffff0000u);
+        float w2 = uintBitsToFloat((wv.y & 0xffffu) << 16u), w3 = uintBitsToFloat(wv.y & 0xffff0000u);
+        float w4 = uintBitsToFloat((wv.z & 0xffffu) << 16u), w5 = uintBitsToFloat(wv.z & 0xffff0000u);
+        float w6 = uintBitsToFloat((wv.w & 0xffffu) << 16u), w7 = uintBitsToFloat(wv.w & 0xffff0000u);
+        {
+            uvec4 xv = X8[xb0 + i];
+            acc.x = fma(uintBitsToFloat((xv.x & 0xffffu) << 16u), w0, acc.x);
+            acc.x = fma(uintBitsToFloat(xv.x & 0xffff0000u), w1, acc.x);
+            acc.x = fma(uintBitsToFloat((xv.y & 0xffffu) << 16u), w2, acc.x);
+            acc.x = fma(uintBitsToFloat(xv.y & 0xffff0000u), w3, acc.x);
+            acc.x = fma(uintBitsToFloat((xv.z & 0xffffu) << 16u), w4, acc.x);
+            acc.x = fma(uintBitsToFloat(xv.z & 0xffff0000u), w5, acc.x);
+            acc.x = fma(uintBitsToFloat((xv.w & 0xffffu) << 16u), w6, acc.x);
+            acc.x = fma(uintBitsToFloat(xv.w & 0xffff0000u), w7, acc.x);
+        }
         if (cnt > 1u) {
-            uint16_t r1 = to_bf16(tot1);
-            if (pc.act_mode == 2u) r1 = to_bf16(2.0 * cut(tf_sigmoid(cut(bf(r1) / float(pc.streams)))));
-            Y[(tok0 + 1u) * pc.y_stride + col] = r1;
+            uvec4 xv = X8[xb1 + i];
+            acc.y = fma(uintBitsToFloat((xv.x & 0xffffu) << 16u), w0, acc.y);
+            acc.y = fma(uintBitsToFloat(xv.x & 0xffff0000u), w1, acc.y);
+            acc.y = fma(uintBitsToFloat((xv.y & 0xffffu) << 16u), w2, acc.y);
+            acc.y = fma(uintBitsToFloat(xv.y & 0xffff0000u), w3, acc.y);
+            acc.y = fma(uintBitsToFloat((xv.z & 0xffffu) << 16u), w4, acc.y);
+            acc.y = fma(uintBitsToFloat(xv.z & 0xffff0000u), w5, acc.y);
+            acc.y = fma(uintBitsToFloat((xv.w & 0xffffu) << 16u), w6, acc.y);
+            acc.y = fma(uintBitsToFloat(xv.w & 0xffff0000u), w7, acc.y);
         }
         if (cnt > 2u) {
-            uint16_t r2 = to_bf16(tot2);
-            if (pc.act_mode == 2u) r2 = to_bf16(2.0 * cut(tf_sigmoid(cut(bf(r2) / float(pc.streams)))));
-            Y[(tok0 + 2u) * pc.y_stride + col] = r2;
+            uvec4 xv = X8[xb2 + i];
+            acc.z = fma(uintBitsToFloat((xv.x & 0xffffu) << 16u), w0, acc.z);
+            acc.z = fma(uintBitsToFloat(xv.x & 0xffff0000u), w1, acc.z);
+            acc.z = fma(uintBitsToFloat((xv.y & 0xffffu) << 16u), w2, acc.z);
+            acc.z = fma(uintBitsToFloat(xv.y & 0xffff0000u), w3, acc.z);
+            acc.z = fma(uintBitsToFloat((xv.z & 0xffffu) << 16u), w4, acc.z);
+            acc.z = fma(uintBitsToFloat(xv.z & 0xffff0000u), w5, acc.z);
+            acc.z = fma(uintBitsToFloat((xv.w & 0xffffu) << 16u), w6, acc.z);
+            acc.z = fma(uintBitsToFloat(xv.w & 0xffff0000u), w7, acc.z);
         }
         if (cnt > 3u) {
-            uint16_t r3 = to_bf16(tot3);
-            if (pc.act_mode == 2u) r3 = to_bf16(2.0 * cut(tf_sigmoid(cut(bf(r3) / float(pc.streams)))));
-            Y[(tok0 + 3u) * pc.y_stride + col] = r3;
+            uvec4 xv = X8[xb3 + i];
+            acc.w = fma(uintBitsToFloat((xv.x & 0xffffu) << 16u), w0, acc.w);
+            acc.w = fma(uintBitsToFloat(xv.x & 0xffff0000u), w1, acc.w);
+            acc.w = fma(uintBitsToFloat((xv.y & 0xffffu) << 16u), w2, acc.w);
+            acc.w = fma(uintBitsToFloat(xv.y & 0xffff0000u), w3, acc.w);
+            acc.w = fma(uintBitsToFloat((xv.z & 0xffffu) << 16u), w4, acc.w);
+            acc.w = fma(uintBitsToFloat(xv.z & 0xffff0000u), w5, acc.w);
+            acc.w = fma(uintBitsToFloat((xv.w & 0xffffu) << 16u), w6, acc.w);
+            acc.w = fma(uintBitsToFloat(xv.w & 0xffff0000u), w7, acc.w);
+        }
+    }
+
+    uint lane = tid & 31u;
+    uint warp = tid >> 5u;
+    acc.x = xor_reduce32(acc.x);
+    if (cnt > 1u) acc.y = xor_reduce32(acc.y);
+    if (cnt > 2u) acc.z = xor_reduce32(acc.z);
+    if (cnt > 3u) acc.w = xor_reduce32(acc.w);
+    if (lane == 0u) sh_p[warp] = acc;
+    barrier();
+
+    if (tid == 0u) {
+        vec4 tot = ((sh_p[0] + sh_p[1]) + (sh_p[2] + sh_p[3])) + ((sh_p[4] + sh_p[5]) + (sh_p[6] + sh_p[7]));
+        for (uint m = 0u; m < cnt; ++m) {
+            uint16_t r = to_bf16(tot[m]);
+            if (pc.act_mode == 2u) r = to_bf16(2.0 * cut(tf_sigmoid(cut(bf(r) / float(pc.streams)))));
+            Y[(tok0 + m) * pc.y_stride + col] = r;
         }
     }
 }

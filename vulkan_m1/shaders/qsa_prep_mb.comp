@@ -1,15 +1,16 @@
 #version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
 #include "common.glsl"
 
-// Batched QSA Q/K prep for chunked prefill: RMSNorm + partial RoPE + store K,V into KV cache.
-// Reads directly from ck.b_hmx_qsa_in[n_tok, qsa_pw] and writes Q to b_qsa_q_mb[n_tok, NQ * HD].
-// Exact same tree-reduction order as qsa_prep.comp (bit-exact).
-// Dispatch: (NQ + NKV, n_tok, 1) with 256 threads/group (1 thread per head_dim d=0..255).
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+// Batched QSA Q/K prep: RMSNorm + partial RoPE (rd=64) + store K,V into KV cache.
+// 64 threads/group (1 full Adreno 840 wave), each lane holds 4 dims (t, t+64, t+128, t+192):
+//   - On 64-lane Adreno: ZERO shared memory and ZERO barriers! Exact bit-identical tree order!
+// Dispatch: (NQ + NKV, n_tok, 1) with 64 threads/group. Requires hd == 256, rd == 64.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer QkvBuf { uint16_t P[]; };   // [n_tok * qsa_pw]
-layout(set = 0, binding = 1) readonly buffer QwBuf { float QW[]; };      // [HD] (already 1+w)
-layout(set = 0, binding = 2) readonly buffer KwBuf { float KW[]; };      // [HD] (already 1+w)
+layout(set = 0, binding = 1) readonly buffer QwBuf { float QW[]; };      // [HD]
+layout(set = 0, binding = 2) readonly buffer KwBuf { float KW[]; };      // [HD]
 layout(set = 0, binding = 3) writeonly buffer QBuf { uint16_t Q[]; };    // [n_tok * NQ * HD]
 layout(set = 0, binding = 4) writeonly buffer KcBuf { uint16_t KC[]; };  // [max_ctx * NKV * HD]
 layout(set = 0, binding = 5) writeonly buffer VcBuf { uint16_t VC[]; };  // [max_ctx * NKV * HD]
@@ -21,17 +22,16 @@ layout(push_constant) uniform PC {
     uint rd;        // 64
     uint pos0;      // first token position in chunk
     uint n_tok;     // tokens in chunk
-    uint qsa_pw;    // stride of P per token (NQ*2*HD + 2*NKV*HD)
+    uint qsa_pw;    // stride of P per token
     float eps;      // 1e-6
     float log2base; // log2(1e7)
     uint tok_off;   // starting token offset in P and Q
 } pc;
 
-shared float sh_ss[256];
-shared float sh_norm[256];
+shared float sh_tmp[64];
 
 void main() {
-    uint d = gl_LocalInvocationID.x; // 0..255
+    uint t = gl_LocalInvocationID.x; // 0..63
     uint head = gl_WorkGroupID.x;    // 0..NQ+NKV-1
     uint tok = gl_WorkGroupID.y;     // 0..n_tok-1
     if (tok >= pc.n_tok) return;
@@ -40,39 +40,71 @@ void main() {
     uint g_tok = pc.tok_off + tok;
     uint p_base = g_tok * pc.qsa_pw;
     bool isq = head < pc.nq;
-    uint src = p_base + (isq ? (head * 2u * pc.hd + d) : (pc.nq * 2u * pc.hd + (head - pc.nq) * pc.hd + d));
+    uint src_base = p_base + (isq ? (head * 2u * pc.hd) : (pc.nq * 2u * pc.hd + (head - pc.nq) * pc.hd));
 
-    float x = bf(P[src]);
-    sh_ss[d] = x * x;
-    barrier();
-    for (uint s = 128u; s > 0u; s >>= 1u) {
-        if (d < s) sh_ss[d] += sh_ss[d + s];
+    uint d0 = t, d1 = t + 64u, d2 = t + 128u, d3 = t + 192u;
+    float x0 = bf(P[src_base + d0]);
+    float x1 = bf(P[src_base + d1]);
+    float x2 = bf(P[src_base + d2]);
+    float x3 = bf(P[src_base + d3]);
+
+    // Exact binary-tree reduction order (s=128, s=64, then s=32..1)
+    float ss = (x0 * x0 + x2 * x2) + (x1 * x1 + x3 * x3);
+    bool sg64 = (gl_SubgroupSize >= 64u);
+    if (sg64) {
+        ss += subgroupShuffleXor(ss, 32u);
+    } else {
+        sh_tmp[t] = ss;
+        barrier();
+        ss += sh_tmp[t ^ 32u];
         barrier();
     }
-    float inv = inversesqrt(sh_ss[0] / float(pc.hd) + pc.eps);
-    float nw = isq ? QW[d] : KW[d];
-    sh_norm[d] = cut((x * inv) * nw);
-    barrier();
+    ss += subgroupShuffleXor(ss, 16u);
+    ss += subgroupShuffleXor(ss, 8u);
+    ss += subgroupShuffleXor(ss, 4u);
+    ss += subgroupShuffleXor(ss, 2u);
+    ss += subgroupShuffleXor(ss, 1u);
 
-    float out_v = sh_norm[d];
-    if (d < pc.rd) {
-        uint hr = pc.rd >> 1u;
-        uint i = d % hr;
-        float freq = exp2(-(float(i) / float(hr)) * pc.log2base);
-        float angle = float(pos) * freq;
-        float co = cos(angle);
-        float si = sin(angle);
-        out_v = (d < hr) ? (sh_norm[d] * co - sh_norm[d + hr] * si)
-                         : (sh_norm[d - hr] * si + sh_norm[d] * co);
+    float inv = inversesqrt(ss / float(pc.hd) + pc.eps);
+    float n0 = cut((x0 * inv) * (isq ? QW[d0] : KW[d0]));
+    float n1 = cut((x1 * inv) * (isq ? QW[d1] : KW[d1]));
+    float n2 = cut((x2 * inv) * (isq ? QW[d2] : KW[d2]));
+    float n3 = cut((x3 * inv) * (isq ? QW[d3] : KW[d3]));
+
+    // Partial RoPE on first rd=64 dims (d0 = t in 0..63, partner is t ^ 32).
+    float partner;
+    if (sg64) {
+        partner = subgroupShuffleXor(n0, 32u);
+    } else {
+        sh_tmp[t] = n0;
+        barrier();
+        partner = sh_tmp[t ^ 32u];
     }
+    uint hr = pc.rd >> 1u; // 32
+    uint i = t & 31u;
+    float freq = exp2(-(float(i) / float(hr)) * pc.log2base);
+    float angle = float(pos) * freq;
+    float co = cos(angle);
+    float si = sin(angle);
+    float r0 = (t < hr) ? (n0 * co - partner * si) : (partner * si + n0 * co);
 
     if (isq) {
-        Q[(g_tok * pc.nq + head) * pc.hd + d] = to_bf16(out_v);
+        uint q_base = (g_tok * pc.nq + head) * pc.hd;
+        Q[q_base + d0] = to_bf16(r0);
+        Q[q_base + d1] = to_bf16(n1);
+        Q[q_base + d2] = to_bf16(n2);
+        Q[q_base + d3] = to_bf16(n3);
     } else {
         uint kvh = head - pc.nq;
-        uint kv_idx = (pos * pc.nkv + kvh) * pc.hd + d;
-        KC[kv_idx] = to_bf16(out_v);
-        uint v_src = p_base + pc.nq * 2u * pc.hd + (pc.nkv + kvh) * pc.hd + d;
-        VC[kv_idx] = P[v_src];
+        uint kv_base = (pos * pc.nkv + kvh) * pc.hd;
+        KC[kv_base + d0] = to_bf16(r0);
+        KC[kv_base + d1] = to_bf16(n1);
+        KC[kv_base + d2] = to_bf16(n2);
+        KC[kv_base + d3] = to_bf16(n3);
+        uint v_base = p_base + pc.nq * 2u * pc.hd + (pc.nkv + kvh) * pc.hd;
+        VC[kv_base + d0] = P[v_base + d0];
+        VC[kv_base + d1] = P[v_base + d1];
+        VC[kv_base + d2] = P[v_base + d2];
+        VC[kv_base + d3] = P[v_base + d3];
     }
 }

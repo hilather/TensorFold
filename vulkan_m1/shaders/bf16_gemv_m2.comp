@@ -1,12 +1,13 @@
 #version 450
 #include "common.glsl"
 
-// Fused M=2 BF16 GEMV (for hc.inject [8192 -> 4]): reads BF16 weights ONCE for both tok0 and tok1!
-// Dispatch: (N, 1, 1) with 32 threads per output column.
-layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+// Fused M=2 BF16 GEMV (for hc.inject [8192 -> 4]): vectorized uvec4 (8x bf16) loads, 256 threads/WG
+// (4 full Adreno waves per output column), single reduction at the end (no in-loop shuffles!).
+// Dispatch: (N, 1, 1) with 256 threads/group. Requires K % 2048 == 0 (or K % 8 == 0).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
-layout(set = 0, binding = 0) readonly buffer XBuf { uint16_t X[]; };
-layout(set = 0, binding = 1) readonly buffer WBuf { uint16_t W[]; };
+layout(set = 0, binding = 0) readonly buffer XBuf { uvec4 X8[]; };
+layout(set = 0, binding = 1) readonly buffer WBuf { uvec4 W8[]; };
 layout(set = 0, binding = 2) writeonly buffer YBuf { uint16_t Y[]; };
 
 layout(push_constant) uniform PC {
@@ -17,26 +18,57 @@ layout(push_constant) uniform PC {
     uint y_stride;   // uint16s between tok0 and tok1 (INJ_STRIDE_B / 2 = 128)
 } pc;
 
+shared float sh_p0[8];
+shared float sh_p1[8];
+
 void main() {
-    uint lane = gl_LocalInvocationID.x;
+    uint tid = gl_LocalInvocationID.x;
     uint col = gl_WorkGroupID.x;
     if (col >= pc.n) return;
-    uint K = pc.k;
-    uint G = K >> 6u;
-    float tot0 = 0.0;
-    float tot1 = 0.0;
-    uint wbase = col * K;
-    for (uint g = 0u; g < G; ++g) {
-        uint k0 = (g << 6u) + lane;
-        uint k1 = k0 + 32u;
-        float w0 = bf(W[wbase + k0]);
-        float w1 = bf(W[wbase + k1]);
-        float p0 = fma(bf(X[k1]), w1, fma(bf(X[k0]), w0, 0.0));
-        float p1 = fma(bf(X[K + k1]), w1, fma(bf(X[K + k0]), w0, 0.0));
-        tot0 += xor_reduce32(p0);
-        tot1 += xor_reduce32(p1);
+    uint K8 = pc.k >> 3u;
+    uint wbase = col * K8;
+    float acc0 = 0.0;
+    float acc1 = 0.0;
+    for (uint i = tid; i < K8; i += 256u) {
+        uvec4 wv = W8[wbase + i];
+        uvec4 xv0 = X8[i];
+        uvec4 xv1 = X8[K8 + i];
+
+        float w0 = uintBitsToFloat((wv.x & 0xffffu) << 16u), w1 = uintBitsToFloat(wv.x & 0xffff0000u);
+        float w2 = uintBitsToFloat((wv.y & 0xffffu) << 16u), w3 = uintBitsToFloat(wv.y & 0xffff0000u);
+        float w4 = uintBitsToFloat((wv.z & 0xffffu) << 16u), w5 = uintBitsToFloat(wv.z & 0xffff0000u);
+        float w6 = uintBitsToFloat((wv.w & 0xffffu) << 16u), w7 = uintBitsToFloat(wv.w & 0xffff0000u);
+
+        acc0 = fma(uintBitsToFloat((xv0.x & 0xffffu) << 16u), w0, acc0);
+        acc0 = fma(uintBitsToFloat(xv0.x & 0xffff0000u), w1, acc0);
+        acc0 = fma(uintBitsToFloat((xv0.y & 0xffffu) << 16u), w2, acc0);
+        acc0 = fma(uintBitsToFloat(xv0.y & 0xffff0000u), w3, acc0);
+        acc0 = fma(uintBitsToFloat((xv0.z & 0xffffu) << 16u), w4, acc0);
+        acc0 = fma(uintBitsToFloat(xv0.z & 0xffff0000u), w5, acc0);
+        acc0 = fma(uintBitsToFloat((xv0.w & 0xffffu) << 16u), w6, acc0);
+        acc0 = fma(uintBitsToFloat(xv0.w & 0xffff0000u), w7, acc0);
+
+        acc1 = fma(uintBitsToFloat((xv1.x & 0xffffu) << 16u), w0, acc1);
+        acc1 = fma(uintBitsToFloat(xv1.x & 0xffff0000u), w1, acc1);
+        acc1 = fma(uintBitsToFloat((xv1.y & 0xffffu) << 16u), w2, acc1);
+        acc1 = fma(uintBitsToFloat(xv1.y & 0xffff0000u), w3, acc1);
+        acc1 = fma(uintBitsToFloat((xv1.z & 0xffffu) << 16u), w4, acc1);
+        acc1 = fma(uintBitsToFloat(xv1.z & 0xffff0000u), w5, acc1);
+        acc1 = fma(uintBitsToFloat((xv1.w & 0xffffu) << 16u), w6, acc1);
+        acc1 = fma(uintBitsToFloat(xv1.w & 0xffff0000u), w7, acc1);
     }
+    uint lane = tid & 31u;
+    uint warp = tid >> 5u;
+    acc0 = xor_reduce32(acc0);
+    acc1 = xor_reduce32(acc1);
     if (lane == 0u) {
+        sh_p0[warp] = acc0;
+        sh_p1[warp] = acc1;
+    }
+    barrier();
+    if (tid == 0u) {
+        float tot0 = ((sh_p0[0] + sh_p0[1]) + (sh_p0[2] + sh_p0[3])) + ((sh_p0[4] + sh_p0[5]) + (sh_p0[6] + sh_p0[7]));
+        float tot1 = ((sh_p1[0] + sh_p1[1]) + (sh_p1[2] + sh_p1[3])) + ((sh_p1[4] + sh_p1[5]) + (sh_p1[6] + sh_p1[7]));
         uint16_t r0 = to_bf16(tot0);
         uint16_t r1 = to_bf16(tot1);
         if (pc.act_mode == 2u) {

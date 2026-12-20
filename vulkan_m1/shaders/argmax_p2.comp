@@ -1,7 +1,8 @@
 #version 450
 #include "common.glsl"
 
-// Pass 2 of exact GPU argmax: reduces 256 partial maxima to final OUT[0]=best_id, OUT[1]=nonfinite.
+// Pass 2 of exact GPU argmax: reduces 256 partial maxima to final OUT[0]=best_id, OUT[1]=nonfinite,
+// OUT[2]=floatBitsToUint(top1 - top2) logit margin (for confidence-gated speculative drafting!).
 // Dispatch: (1, 1, 1) with 64 threads/group (Adreno 840 subgroup=64).
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -13,23 +14,40 @@ layout(set = 0, binding = 3) writeonly buffer OutBuf { uint OUT[]; };
 void main() {
     uint lane = gl_LocalInvocationID.x;
     float bv = uintBitsToFloat(0xff800000u);
+    float sv = uintBitsToFloat(0xff800000u);
     uint bi = 0xffffffffu;
     uint nf = 0u;
     for (uint i = lane; i < 256u; i += 64u) {
         float v = PV[i];
         uint idx = PI[i];
-        nf |= PNF[i];
-        if (v > bv || (v == bv && idx < bi)) { bv = v; bi = idx; }
+        uint pnf = PNF[i];
+        nf |= (pnf & 1u);
+        float svi = uintBitsToFloat(pnf & 0xffff0000u);
+        if (v > bv || (v == bv && idx < bi)) {
+            sv = max(bv, svi);
+            bv = v;
+            bi = idx;
+        } else {
+            sv = max(sv, v);
+        }
     }
     for (uint mask = 32u; mask > 0u; mask >>= 1u) {
         float ov = subgroupShuffleXor(bv, mask);
+        float osv = subgroupShuffleXor(sv, mask);
         uint oi = subgroupShuffleXor(bi, mask);
         uint onf = subgroupShuffleXor(nf, mask);
         nf |= onf;
-        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        if (ov > bv || (ov == bv && oi < bi)) {
+            sv = max(bv, osv);
+            bv = ov;
+            bi = oi;
+        } else {
+            sv = max(sv, ov);
+        }
     }
     if (lane == 0u) {
         OUT[0] = bi;
         OUT[1] = nf;
+        OUT[2] = floatBitsToUint(bv - sv);
     }
 }

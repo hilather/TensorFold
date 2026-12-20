@@ -416,18 +416,28 @@ int main(int argc, char ** argv) {
         const uint32_t ue[NU] = { 3, 0, 5, 1, 2 };
         const uint32_t us0[NU] = { 0, 1, 2, 3, 0xffffffffu };
         const uint32_t us1[NU] = { 3, 0, 2, 0xffffffffu, 1 };
-        Buf unb = mkbuf(NU * 16), sib = mkbuf(N_EXP * 4), x2 = mkbuf(2 * D_MODEL * 4);
+        Buf unb = mkbuf(NU * 16), sib = mkbuf(N_EXP * 4), x2 = mkbuf(2 * D_MODEL * 4), wb2 = mkbuf(off[0] + off[1]);
+        size_t off2 = 64;
         for (int u = 0; u < NU; ++u) {
             uint32_t * q = (uint32_t *) unb.p + u * 4;
             q[0] = ue[u]; q[1] = us0[u]; q[2] = us1[u]; q[3] = 0;
         }
-        for (int e = 0; e < N_EXP; ++e)
-            ((uint32_t *) sib.p)[e] = e == 4 ? 0xffffffffu : ((rec[e] & 0x7fffffffu) | (in_w1[e] ? 0x80000000u : 0u) | (planes[e] == 2 ? 0x40000000u : 0u));
+        for (int e = 0; e < N_EXP; ++e) {
+            if (e == 4) { ((uint32_t *) sib.p)[e] = 0xffffffffu; continue; }
+            if (planes[e] == 1 && e == 3) {
+                // Exercise W2 (1-plane half-slot pool, bit 29) alongside W0/W1!
+                memcpy((uint8_t *) wb2.p + off2, recs[e], rec_bytes[e]);
+                ((uint32_t *) sib.p)[e] = (uint32_t) (off2 / 4) | 0x20000000u;
+                off2 += rec_bytes[e] + 4096;
+            } else {
+                ((uint32_t *) sib.p)[e] = (rec[e] & 0x1fffffffu) | (in_w1[e] ? 0x80000000u : 0u) | (planes[e] == 2 ? 0x40000000u : 0u);
+            }
+        }
         for (int i = 0; i < 2 * D_MODEL; ++i) ((float *) x2.p)[i] = ((float) (krnd() % 20001) - 10000.0f) / 5000.0f;
         Buf h2 = mkbuf((size_t) 2 * TK * D_FF * 4), hr2 = mkbuf((size_t) 2 * TK * D_FF * 4), y2 = mkbuf((size_t) 2 * TK * D_MODEL * 2);
         struct { uint32_t n_uniq, topk, n, k; } ppc = { NU, TK, D_FF, D_MODEL };
-        Buf g2[6] = { x2, w0, w1, unb, sib, h2 };
-        run(dir, "moe_ptq_gate_up_m2.spv", g2, 6, &ppc, sizeof ppc, (D_FF + 3) / 4, NU);
+        Buf g2[8] = { x2, w0, w1, unb, sib, h2, wb2, w0 };
+        run(dir, "moe_ptq_gate_up_m2.spv", g2, 8, &ppc, sizeof ppc, (D_FF + 3) / 4, NU);
         static double h2_ref[2 * TK * D_FF], hr2_ref[2 * TK * D_FF], y2_ref[2 * TK * D_MODEL];
         const float * xg = x2.p;
         for (int u = 0; u < NU; ++u) {
@@ -458,8 +468,8 @@ int main(int argc, char ** argv) {
         }
         cmp("pair rot_mid", hr2_ref, hr2.p, 2 * TK * D_FF, 1e-6);
         ppc = (typeof(ppc)) { NU, TK, D_MODEL, D_FF };
-        Buf d2[6] = { hr2, w0, w1, unb, sib, y2 };
-        run(dir, "moe_ptq_down_m2.spv", d2, 6, &ppc, sizeof ppc, (D_MODEL + 7) / 8, NU);
+        Buf d2[8] = { hr2, w0, w1, unb, sib, y2, wb2, w0 };
+        run(dir, "moe_ptq_down_m2.spv", d2, 8, &ppc, sizeof ppc, (D_MODEL + 7) / 8, NU);
         const float * hg = hr2.p;
         for (int u = 0; u < NU; ++u) {
             int e = (int) ue[u];
@@ -489,10 +499,10 @@ int main(int argc, char ** argv) {
             int reps = atoi(bench2);
             if (reps < 1) reps = 100;
             ppc = (typeof(ppc)) { NU, TK, D_FF, D_MODEL };
-            double t = run_reps(dir, "moe_ptq_gate_up_m2.spv", g2, 6, &ppc, sizeof ppc, (D_FF + 3) / 4, NU, reps);
+            double t = run_reps(dir, "moe_ptq_gate_up_m2.spv", g2, 8, &ppc, sizeof ppc, (D_FF + 3) / 4, NU, reps);
             printf("bench pair gate_up, %d experts %8.1f us\n", NU, t);
             ppc = (typeof(ppc)) { NU, TK, D_MODEL, D_FF };
-            t = run_reps(dir, "moe_ptq_down_m2.spv", d2, 6, &ppc, sizeof ppc, (D_MODEL + 7) / 8, NU, reps);
+            t = run_reps(dir, "moe_ptq_down_m2.spv", d2, 8, &ppc, sizeof ppc, (D_MODEL + 7) / 8, NU, reps);
             printf("bench pair down, %d experts    %8.1f us\n", NU, t);
         }
     }
@@ -574,11 +584,11 @@ static int golden_main(const char * dir, const char * pack_path, const char * go
         static float yref[64][D_MODEL];
         for (uint32_t e = 0; e < ne; ++e)
             if (fread(&ids[e], 4, 1, gf) != 1 || fread(yref[e], 4, D_MODEL, gf) != D_MODEL) return 2;
-        Buf w0 = mkbuf(max_rec * ne + 4096), w1 = mkbuf(4096), idb = mkbuf(4 * ne), recb = mkbuf(4 * n_exp);
-        uint32_t * rec = recb.p;
-        for (uint32_t e = 0; e < n_exp; ++e) rec[e] = 0xffffffffu;
-        uint32_t mask1 = 0, mask2 = 0, gu_words2 = 0, gu_words1 = 0;
-        size_t at = 0;
+        Buf w0 = mkbuf(max_rec * ne + 4096), w1 = mkbuf(4096), w2 = mkbuf(max_rec * ne + 4096);
+        Buf unb = mkbuf(ne * 16), sib = mkbuf(ne * 4);
+        uint32_t * sinfo = sib.p;
+        uint32_t mask2 = 0;
+        size_t at0 = 0, at2 = 0;
         for (uint32_t e = 0; e < ne; ++e) {
             uint8_t ent[24];
             fseek(pf, (long) (index_off + ((uint64_t) layer * n_exp + ids[e]) * 24), SEEK_SET);
@@ -588,34 +598,37 @@ static int golden_main(const char * dir, const char * pack_path, const char * go
             int g_gu = ent[16], g_dn = ent[17];
             if (g_gu != g_dn || (g_gu != 3 && g_gu != 4)) { fprintf(stderr, "expert %u gears %d/%d not handled\n", ids[e], g_gu, g_dn); return 2; }
             fseek(pf, (long) off, SEEK_SET);
-            if (fread((uint8_t *) w0.p + at, 1, gu + dn, pf) != gu + dn) return 2;
-            rec[ids[e]] = (uint32_t) (at / 4);
-            ((uint32_t *) idb.p)[e] = ids[e];
-            if (g_gu == 3) { mask1 |= 1u << e; gu_words1 = gu / 4; } else { mask2 |= 1u << e; gu_words2 = gu / 4; }
-            at += ((gu + dn + 4095) / 4096) * 4096;
+            if (g_gu == 3) {
+                if (fread((uint8_t *) w2.p + at2, 1, gu + dn, pf) != gu + dn) return 2;
+                sinfo[e] = (uint32_t) (at2 / 4) | 0x20000000u;
+                at2 += ((gu + dn + 4095) / 4096) * 4096;
+            } else {
+                if (fread((uint8_t *) w0.p + at0, 1, gu + dn, pf) != gu + dn) return 2;
+                sinfo[e] = (uint32_t) (at0 / 4) | 0x40000000u;
+                mask2 |= 1u << e;
+                at0 += ((gu + dn + 4095) / 4096) * 4096;
+            }
+            uint32_t * uq = (uint32_t *) unb.p + e * 4;
+            uq[0] = e; uq[1] = e; uq[2] = e; uq[3] = 0;
         }
-        // x -> rot_in (fp32 path), gate_up per gear, rot_mid per slot, down per gear.
-        Buf xb = mkbuf(D_MODEL * 4), xr = mkbuf(D_MODEL * 4), hb = mkbuf((size_t) ne * D_FF * 4), hrb = mkbuf((size_t) ne * D_FF * 4);
-        Buf yb = mkbuf((size_t) ne * D_MODEL * 2);
+        // Run the real pair kernels (moe_ptq_gate_up_m2 / moe_ptq_down_m2) with both positions!
+        Buf xb = mkbuf(2 * D_MODEL * 4), xr = mkbuf(2 * D_MODEL * 4);
+        Buf hb = mkbuf((size_t) 2 * ne * D_FF * 4), hrb = mkbuf((size_t) 2 * ne * D_FF * 4);
+        Buf yb = mkbuf((size_t) 2 * ne * D_MODEL * 2);
         memcpy(xb.p, x, sizeof x);
+        memcpy((float *) xb.p + D_MODEL, x, sizeof x);
         struct { uint32_t len, n; float inv; } rpc = { D_MODEL, (uint32_t) rn, 1.0f / sqrtf((float) rn) };
         Buf rb[3] = { xb, sg_in, xr };
-        run(dir, "ts_rot_f32.spv", rb, 3, &rpc, sizeof rpc, D_MODEL / rn, 1);
-        Buf gb[6] = { xr, w0, w1, idb, recb, hb };
-        struct { uint32_t slots, n, k; } gpc;
-        gpc = (typeof(gpc)) { ne | (mask1 << 8), D_FF, D_MODEL };
-        if (mask1) run(dir, "moe_ptq_gate_up_p1.spv", gb, 6, &gpc, sizeof gpc, (D_FF + 1) / 2, ne);
-        gpc.slots = ne | (mask2 << 8);
-        if (mask2) run(dir, "moe_ptq_gate_up_p2.spv", gb, 6, &gpc, sizeof gpc, (D_FF + 1) / 2, ne);
+        run(dir, "ts_rot_f32.spv", rb, 3, &rpc, sizeof rpc, D_MODEL / rn, 2);
+        struct { uint32_t n_uniq, topk, n, k; } ppc = { ne, ne, D_FF, D_MODEL };
+        Buf gb[8] = { xr, w0, w1, unb, sib, hb, w2, w0 };
+        run(dir, "moe_ptq_gate_up_m2.spv", gb, 8, &ppc, sizeof ppc, (D_FF + 3) / 4, ne);
         rpc = (typeof(rpc)) { D_FF, (uint32_t) rm, 1.0f / sqrtf((float) rm) };
         Buf mb[3] = { hb, sg_mid, hrb };
-        run(dir, "ts_rot_f32.spv", mb, 3, &rpc, sizeof rpc, D_FF / rm, ne);
-        Buf db[6] = { hrb, w0, w1, idb, recb, yb };
-        struct { uint32_t slots, n, k, down_off; } dpc;
-        dpc = (typeof(dpc)) { ne | (mask1 << 8), D_MODEL, D_FF, gu_words1 };
-        if (mask1) run(dir, "moe_ptq_down_p1.spv", db, 6, &dpc, sizeof dpc, D_MODEL / 2, ne);
-        dpc = (typeof(dpc)) { ne | (mask2 << 8), D_MODEL, D_FF, gu_words2 };
-        if (mask2) run(dir, "moe_ptq_down_p2.spv", db, 6, &dpc, sizeof dpc, D_MODEL / 2, ne);
+        run(dir, "ts_rot_f32.spv", mb, 3, &rpc, sizeof rpc, D_FF / rm, 2 * ne);
+        ppc = (typeof(ppc)) { ne, ne, D_MODEL, D_FF };
+        Buf db[8] = { hrb, w0, w1, unb, sib, yb, w2, w0 };
+        run(dir, "moe_ptq_down_m2.spv", db, 8, &ppc, sizeof ppc, (D_MODEL + 7) / 8, ne);
         for (uint32_t e = 0; e < ne; ++e) {
             double rms = 0, worst = 0;
             for (int i = 0; i < D_MODEL; ++i) rms += (double) yref[e][i] * yref[e][i];

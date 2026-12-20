@@ -57,6 +57,7 @@ void main() {
     uint c1 = pc.hidden + j;
     uint c2 = 2u * pc.hidden + j;
     uint c3 = 3u * pc.hidden + j;
+    uint r0 = j * 4u, r1 = r0 + 1u, r2 = r0 + 2u, r3 = r0 + 3u;
 
     for (uint g2 = 0u; g2 < G2; ++g2) {
         uint g = (g2 << 1u) + half_g;
@@ -72,14 +73,14 @@ void main() {
         float asum = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
         uint w_off = (g2 << 4u) + lane;
 
-        uint gi0 = c0 * G + g;
-        t0 += dot8_q4(W8[c0 * K8 + w_off], bf(SC[gi0]), bf(BI[gi0]), asum, a0, a1, a2, a3, a4, a5, a6, a7);
-        uint gi1 = c1 * G + g;
-        t1 += dot8_q4(W8[c1 * K8 + w_off], bf(SC[gi1]), bf(BI[gi1]), asum, a0, a1, a2, a3, a4, a5, a6, a7);
-        uint gi2 = c2 * G + g;
-        t2 += dot8_q4(W8[c2 * K8 + w_off], bf(SC[gi2]), bf(BI[gi2]), asum, a0, a1, a2, a3, a4, a5, a6, a7);
-        uint gi3 = c3 * G + g;
-        t3 += dot8_q4(W8[c3 * K8 + w_off], bf(SC[gi3]), bf(BI[gi3]), asum, a0, a1, a2, a3, a4, a5, a6, a7);
+        uint gi0 = r0 * G + g;
+        t0 += dot8_q4(W8[r0 * K8 + w_off], bf(SC[gi0]), bf(BI[gi0]), asum, a0, a1, a2, a3, a4, a5, a6, a7);
+        uint gi1 = r1 * G + g;
+        t1 += dot8_q4(W8[r1 * K8 + w_off], bf(SC[gi1]), bf(BI[gi1]), asum, a0, a1, a2, a3, a4, a5, a6, a7);
+        uint gi2 = r2 * G + g;
+        t2 += dot8_q4(W8[r2 * K8 + w_off], bf(SC[gi2]), bf(BI[gi2]), asum, a0, a1, a2, a3, a4, a5, a6, a7);
+        uint gi3 = r3 * G + g;
+        t3 += dot8_q4(W8[r3 * K8 + w_off], bf(SC[gi3]), bf(BI[gi3]), asum, a0, a1, a2, a3, a4, a5, a6, a7);
     }
 
     t0 = xor_reduce16(t0);

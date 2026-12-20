@@ -1,0 +1,73 @@
+#version 450
+#include "common.glsl"
+
+// Speculative M<=4 GDN Part 1 (Conv1D + SiLU + L2 norm) with 5-bank conv ring [0..4] (ZERO rollback math!).
+// Reads pre-step conv state from conv_bank, runs t = 0..n_tok-1, writes post-token-t conv state to (conv_bank + t + 1) % 5.
+// Dispatch: (ch / 128, 1, 1) with 128 threads/group.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { uint16_t X[]; };        // [n_tok * x_stride]
+layout(set = 0, binding = 1) buffer ConvBuf { uint16_t CONV[]; };          // [5 * 3 * ch]
+layout(set = 0, binding = 2) readonly buffer CwBuf { float CW[]; };        // [ch * 4]
+layout(set = 0, binding = 3) writeonly buffer FrontBuf { float FRONT[]; }; // [n_tok * ch]
+
+layout(push_constant) uniform PC {
+    uint keys;      // 16
+    uint values;    // 32
+    uint conv_bf16; // 0 or 1
+    uint conv_bank; // 0..4 (starting bank)
+    uint x_stride;  // element stride between tokens in X (PW_STRIDE)
+    uint n_tok;     // 2..4
+} pc;
+
+shared float sh_sq[4];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x; // 0..127
+    uint blk = gl_WorkGroupID.x;       // 0..(ch/128 - 1)
+    uint ch = pc.keys * 256u + pc.values * 128u;
+    uint i = blk * 128u + tid;
+    uint bank_stride = 3u * ch;
+    uint cur_off = pc.conv_bank * bank_stride;
+
+    uint16_t c0 = CONV[cur_off + i];
+    uint16_t c1 = CONV[cur_off + ch + i];
+    uint16_t c2 = CONV[cur_off + 2u * ch + i];
+
+    float w0 = CW[i * 4u + 0u];
+    float w1 = CW[i * 4u + 1u];
+    float w2 = CW[i * 4u + 2u];
+    float w3 = CW[i * 4u + 3u];
+
+    bool do_norm = (blk < 2u * pc.keys);
+    float q_sc = (blk < pc.keys) ? (1.0 / sqrt(128.0)) : 1.0;
+    uint lane = tid & 31u;
+    uint warp = tid >> 5u;
+
+    for (uint t = 0u; t < pc.n_tok; ++t) {
+        uint16_t xt = X[t * pc.x_stride + i];
+        float sum = w0 * bf(c0) + w1 * bf(c1) + w2 * bf(c2) + w3 * bf(xt);
+        float val = cut(tf_silu(pc.conv_bf16 != 0u ? cut(sum) : sum));
+
+        if (do_norm) {
+            float p = xor_reduce32(val * val);
+            if (lane == 0u) sh_sq[warp] = p;
+            barrier();
+            float ss = (sh_sq[0] + sh_sq[1]) + (sh_sq[2] + sh_sq[3]);
+            val *= (1.0 / sqrt(ss + 1e-6)) * q_sc;
+            barrier();
+        }
+        FRONT[t * ch + i] = val;
+
+        c0 = c1;
+        c1 = c2;
+        c2 = xt;
+
+        uint nb = pc.conv_bank + t + 1u;
+        if (nb >= 5u) nb -= 5u;
+        uint dst_off = nb * bank_stride;
+        CONV[dst_off + i] = c0;
+        CONV[dst_off + ch + i] = c1;
+        CONV[dst_off + 2u * ch + i] = c2;
+    }
+}

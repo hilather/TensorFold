@@ -1,7 +1,8 @@
 #version 450
 #include "common.glsl"
 
-// Pass 1 of exact GPU argmax over BF16 logits (strict smaller-index tie-break + nonfinite detection).
+// Pass 1 of exact GPU argmax over BF16 logits (strict smaller-index tie-break + nonfinite + top2 for margin).
+// Packs second-best BF16 logit into high 16 bits of PNF[] so zero extra buffers/bindings are needed!
 // Dispatch: (256, 1, 1) with 64 threads/group (Adreno 840 subgroup=64).
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -16,6 +17,7 @@ layout(push_constant) uniform PC {
 
 void main() {
     float bv = uintBitsToFloat(0xff800000u); // -inf
+    float sv = uintBitsToFloat(0xff800000u); // second-best logit (-inf)
     uint bi = 0xffffffffu;
     uint nf = 0u;
     uint n2 = pc.vocab >> 1u;
@@ -28,21 +30,31 @@ void main() {
         if ((b0 & 0x7f800000u) == 0x7f800000u) nf = 1u;
         if ((b1 & 0x7f800000u) == 0x7f800000u) nf = 1u;
         float v0 = uintBitsToFloat(b0);
-        if (v0 > bv || (v0 == bv && i0 < bi)) { bv = v0; bi = i0; }
+        if (v0 > bv || (v0 == bv && i0 < bi)) { sv = bv; bv = v0; bi = i0; }
+        else if (v0 > sv) { sv = v0; }
         float v1 = uintBitsToFloat(b1);
         uint i1 = i0 + 1u;
-        if (v1 > bv || (v1 == bv && i1 < bi)) { bv = v1; bi = i1; }
+        if (v1 > bv || (v1 == bv && i1 < bi)) { sv = bv; bv = v1; bi = i1; }
+        else if (v1 > sv) { sv = v1; }
     }
     for (uint mask = 32u; mask > 0u; mask >>= 1u) {
         float ov = subgroupShuffleXor(bv, mask);
+        float osv = subgroupShuffleXor(sv, mask);
         uint oi = subgroupShuffleXor(bi, mask);
         uint onf = subgroupShuffleXor(nf, mask);
         nf |= onf;
-        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        if (ov > bv || (ov == bv && oi < bi)) {
+            sv = max(bv, osv);
+            bv = ov;
+            bi = oi;
+        } else {
+            sv = max(sv, ov);
+        }
     }
     if (gl_LocalInvocationID.x == 0u) {
         PV[gl_WorkGroupID.x] = bv;
         PI[gl_WorkGroupID.x] = bi;
-        PNF[gl_WorkGroupID.x] = nf;
+        uint sv_hi = floatBitsToUint(sv) & 0xffff0000u;
+        PNF[gl_WorkGroupID.x] = sv_hi | (nf & 1u);
     }
 }

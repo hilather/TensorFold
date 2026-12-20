@@ -1,0 +1,214 @@
+#version 450
+#include "common.glsl"
+
+// Batched multi-token (BM <= 4) ternary-plane cached MoE down_proj (BF16 out).
+// Powers BOTH M=4 chained-MTP speculative verification AND batched twinplane chunked prefill!
+// Dispatch: ((n + 3) / 4, n_tiles, 1) with 64 threads/group (each 32-lane half takes 2 output rows).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { vec4 X4[]; };
+layout(set = 0, binding = 1) readonly buffer WBuf0 { uint W0[]; };
+layout(set = 0, binding = 2) readonly buffer WBuf1 { uint W1[]; };
+layout(set = 0, binding = 3) readonly buffer TileBuf { uvec4 TILES[]; };  // (pslot, pair_off, cnt, _)
+layout(set = 0, binding = 4) readonly buffer PairBuf { uvec2 PAIRS[]; };  // (x_row_idx, out_row_idx)
+layout(set = 0, binding = 5) readonly buffer SInfoBuf { uint SINFO[]; };
+layout(set = 0, binding = 6) writeonly buffer OutBuf { uint16_t YS[]; };
+layout(set = 0, binding = 7) readonly buffer WBuf2 { uint W2[]; };
+layout(set = 0, binding = 8) readonly buffer WBuf3 { uint W3[]; };
+
+layout(push_constant) uniform PC {
+    uint n_tiles;
+    uint n;   // d_model (2048)
+    uint k;   // d_ff (512)
+    uint _pad;
+} pc;
+
+struct LaneMap { uint word; uint emask; uint mpk; };
+
+LaneMap lane_map(uint L) {
+    LaneMap m;
+    const uint pow3[5] = uint[5](1u, 3u, 9u, 27u, 81u);
+    uint byte0, n0, n2;
+    if (L < 20u) {
+        byte0 = 4u * (L & 3u);
+        n0 = L >> 2u;
+        n2 = n0;
+    } else if (L < 30u) {
+        uint j = L - 20u;
+        byte0 = 16u + 4u * (j & 1u);
+        n0 = j >> 1u;
+        n2 = n0;
+    } else {
+        uint j = L - 30u;
+        byte0 = 24u;
+        n0 = 2u * j;
+        n2 = n0 + 1u;
+    }
+    m.word = byte0 >> 2u;
+    if (L < 30u) {
+        m.emask = 0x00FF00FFu;
+        m.mpk = pow3[n0];
+    } else {
+        m.emask = 0x000000FFu;
+        m.mpk = pow3[n0] | (pow3[n2] << 16u);
+    }
+    return m;
+}
+
+vec4 lane_trits_swar(uint wv, LaneMap m) {
+    uint pe = ((wv & m.emask) * m.mpk) & 0x00FF00FFu;
+    uint po = (((wv >> 8u) & m.emask) * m.mpk) & 0x00FF00FFu;
+    uint e = (pe + (pe << 1u)) >> 8u;
+    uint o = (po + (po << 1u)) >> 8u;
+    return vec4(float(e & 3u), float(o & 3u), float((e >> 16u) & 3u), float((o >> 16u) & 3u));
+}
+
+#define TS_LOAD_W(BUF, IDX) ((BUF == 0u) ? W0[IDX] : (BUF == 1u) ? W1[IDX] : (BUF == 2u) ? W2[IDX] : W3[IDX])
+
+#define TS_MB_DN_BODY(PL, CNT, BUF)                                                                                 \
+    uint bw = 7u * PL;                                                                                              \
+    for (uint blk = 0u; blk < nb; ++blk) {                                                                          \
+        uint xoff = blk * 32u + lane;                                                                               \
+        vec4 x0 = X4[xb0 + xoff]; float s0 = (x0.x + x0.y) + (x0.z + x0.w);                                        \
+        vec4 x1 = (CNT >= 2u) ? X4[xb1 + xoff] : vec4(0.0); float s1 = (CNT >= 2u) ? ((x1.x + x1.y) + (x1.z + x1.w)) : 0.0; \
+        vec4 x2 = (CNT >= 3u) ? X4[xb2 + xoff] : vec4(0.0); float s2 = (CNT >= 3u) ? ((x2.x + x2.y) + (x2.z + x2.w)) : 0.0; \
+        vec4 x3 = (CNT >= 4u) ? X4[xb3 + xoff] : vec4(0.0); float s3 = (CNT >= 4u) ? ((x3.x + x3.y) + (x3.z + x3.w)) : 0.0; \
+        uint bo = blk * bw;                                                                                         \
+        if (PL == 2u && CNT >= 2u) {                                                                                \
+            {                                                                                                       \
+                uint b = r0 + bo;                                                                                   \
+                float d0 = unpackHalf2x16(TS_LOAD_W(BUF, b + 6u) >> 16u).x;                                         \
+                float d1 = unpackHalf2x16(TS_LOAD_W(BUF, b + 13u) >> 16u).x;                                        \
+                vec4 w = fma(lane_trits_swar(TS_LOAD_W(BUF, b + m.word), m), vec4(d0),                              \
+                             lane_trits_swar(TS_LOAD_W(BUF, b + 7u + m.word), m) * d1);                             \
+                float ds = d0 + d1;                                                                                 \
+                a0 += fma(-s0, ds, dot(w, x0));                                                                     \
+                a1 += fma(-s1, ds, dot(w, x1));                                                                     \
+                if (CNT >= 3u) a2 += fma(-s2, ds, dot(w, x2));                                                      \
+                if (CNT >= 4u) a3 += fma(-s3, ds, dot(w, x3));                                                      \
+            }                                                                                                       \
+            {                                                                                                       \
+                uint b = r1 + bo;                                                                                   \
+                float d0 = unpackHalf2x16(TS_LOAD_W(BUF, b + 6u) >> 16u).x;                                         \
+                float d1 = unpackHalf2x16(TS_LOAD_W(BUF, b + 13u) >> 16u).x;                                        \
+                vec4 w = fma(lane_trits_swar(TS_LOAD_W(BUF, b + m.word), m), vec4(d0),                              \
+                             lane_trits_swar(TS_LOAD_W(BUF, b + 7u + m.word), m) * d1);                             \
+                float ds = d0 + d1;                                                                                 \
+                b0 += fma(-s0, ds, dot(w, x0));                                                                     \
+                b1 += fma(-s1, ds, dot(w, x1));                                                                     \
+                if (CNT >= 3u) b2 += fma(-s2, ds, dot(w, x2));                                                      \
+                if (CNT >= 4u) b3 += fma(-s3, ds, dot(w, x3));                                                      \
+            }                                                                                                       \
+        } else {                                                                                                    \
+            for (uint p = 0u; p < PL; ++p) {                                                                        \
+                uint po = bo + 7u * p;                                                                              \
+                {                                                                                                   \
+                    uint b = r0 + po;                                                                               \
+                    float d = unpackHalf2x16(TS_LOAD_W(BUF, b + 6u) >> 16u).x;                                      \
+                    vec4 t = lane_trits_swar(TS_LOAD_W(BUF, b + m.word), m);                                        \
+                    a0 = fma(dot(t, x0) - s0, d, a0);                                                               \
+                    if (CNT >= 2u) a1 = fma(dot(t, x1) - s1, d, a1);                                                \
+                    if (CNT >= 3u) a2 = fma(dot(t, x2) - s2, d, a2);                                                \
+                    if (CNT >= 4u) a3 = fma(dot(t, x3) - s3, d, a3);                                                \
+                }                                                                                                   \
+                {                                                                                                   \
+                    uint b = r1 + po;                                                                               \
+                    float d = unpackHalf2x16(TS_LOAD_W(BUF, b + 6u) >> 16u).x;                                      \
+                    vec4 t = lane_trits_swar(TS_LOAD_W(BUF, b + m.word), m);                                        \
+                    b0 = fma(dot(t, x0) - s0, d, b0);                                                               \
+                    if (CNT >= 2u) b1 = fma(dot(t, x1) - s1, d, b1);                                                \
+                    if (CNT >= 3u) b2 = fma(dot(t, x2) - s2, d, b2);                                                \
+                    if (CNT >= 4u) b3 = fma(dot(t, x3) - s3, d, b3);                                                \
+                }                                                                                                   \
+            }                                                                                                       \
+        }                                                                                                           \
+    }
+
+void run_mb_dn(uint r0, uint r1, uint nb, uint planes, uint buf_id, uint cnt, LaneMap m, uint lane,
+               uint xb0, uint xb1, uint xb2, uint xb3,
+               out float a0, out float a1, out float a2, out float a3,
+               out float b0, out float b1, out float b2, out float b3) {
+    a0 = 0.0; a1 = 0.0; a2 = 0.0; a3 = 0.0;
+    b0 = 0.0; b1 = 0.0; b2 = 0.0; b3 = 0.0;
+    if (planes == 2u) {
+        if (cnt == 4u) {
+            if (buf_id == 0u) { TS_MB_DN_BODY(2u, 4u, 0u) } else if (buf_id == 1u) { TS_MB_DN_BODY(2u, 4u, 1u) } else { TS_MB_DN_BODY(2u, 4u, 3u) }
+        } else if (cnt == 3u) {
+            if (buf_id == 0u) { TS_MB_DN_BODY(2u, 3u, 0u) } else if (buf_id == 1u) { TS_MB_DN_BODY(2u, 3u, 1u) } else { TS_MB_DN_BODY(2u, 3u, 3u) }
+        } else if (cnt == 2u) {
+            if (buf_id == 0u) { TS_MB_DN_BODY(2u, 2u, 0u) } else if (buf_id == 1u) { TS_MB_DN_BODY(2u, 2u, 1u) } else { TS_MB_DN_BODY(2u, 2u, 3u) }
+        } else {
+            if (buf_id == 0u) { TS_MB_DN_BODY(2u, 1u, 0u) } else if (buf_id == 1u) { TS_MB_DN_BODY(2u, 1u, 1u) } else { TS_MB_DN_BODY(2u, 1u, 3u) }
+        }
+    } else {
+        if (cnt == 4u) {
+            if (buf_id == 2u) { TS_MB_DN_BODY(1u, 4u, 2u) } else if (buf_id == 0u) { TS_MB_DN_BODY(1u, 4u, 0u) } else { TS_MB_DN_BODY(1u, 4u, 1u) }
+        } else if (cnt == 3u) {
+            if (buf_id == 2u) { TS_MB_DN_BODY(1u, 3u, 2u) } else if (buf_id == 0u) { TS_MB_DN_BODY(1u, 3u, 0u) } else { TS_MB_DN_BODY(1u, 3u, 1u) }
+        } else if (cnt == 2u) {
+            if (buf_id == 2u) { TS_MB_DN_BODY(1u, 2u, 2u) } else if (buf_id == 0u) { TS_MB_DN_BODY(1u, 2u, 0u) } else { TS_MB_DN_BODY(1u, 2u, 1u) }
+        } else {
+            if (buf_id == 2u) { TS_MB_DN_BODY(1u, 1u, 2u) } else if (buf_id == 0u) { TS_MB_DN_BODY(1u, 1u, 0u) } else { TS_MB_DN_BODY(1u, 1u, 1u) }
+        }
+    }
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint tid = gl_WorkGroupID.y;
+    if (tid >= pc.n_tiles) return;
+
+    uint c0 = (gl_WorkGroupID.x * 2u + (t >> 5u)) * 2u;
+    if (c0 >= pc.n) return;
+    uint c1 = min(c0 + 1u, pc.n - 1u);
+    uint lane = t & 31u;
+
+    uvec4 tile = TILES[tid];
+    uint pslot = tile.x;
+    uint pair_off = tile.y;
+    uint cnt = min(tile.z, 4u);
+    if (cnt == 0u) return;
+
+    uint info = SINFO[pslot];
+    uint buf_id = (((info >> 29u) & 1u) << 1u) | ((info >> 31u) & 1u);
+    uint planes = ((info >> 30u) & 1u) + 1u;
+    uint nb = pc.k >> 7u;
+    uint base = (info & 0x1fffffffu) + 2u * pc.k * (pc.n >> 7u) * 7u * planes;
+    uint row_words = nb * 7u * planes;
+    uint r0 = base + c0 * row_words;
+    uint r1 = base + c1 * row_words;
+
+    uint x_stride4 = pc.k >> 2u;
+    uvec2 pr0 = PAIRS[pair_off];
+    uvec2 pr1 = (cnt >= 2u) ? PAIRS[pair_off + 1u] : pr0;
+    uvec2 pr2 = (cnt >= 3u) ? PAIRS[pair_off + 2u] : pr0;
+    uvec2 pr3 = (cnt >= 4u) ? PAIRS[pair_off + 3u] : pr0;
+
+    LaneMap m = lane_map(lane);
+    float a0, a1, a2, a3, b0, b1, b2, b3;
+    run_mb_dn(r0, r1, nb, planes, buf_id, cnt, m, lane,
+              pr0.y * x_stride4, pr1.y * x_stride4, pr2.y * x_stride4, pr3.y * x_stride4,
+              a0, a1, a2, a3, b0, b1, b2, b3);
+
+    a0 = xor_reduce32(a0); b0 = xor_reduce32(b0);
+    if (cnt >= 2u) { a1 = xor_reduce32(a1); b1 = xor_reduce32(b1); }
+    if (cnt >= 3u) { a2 = xor_reduce32(a2); b2 = xor_reduce32(b2); }
+    if (cnt >= 4u) { a3 = xor_reduce32(a3); b3 = xor_reduce32(b3); }
+
+    if (lane == 0u) {
+        YS[pr0.y * pc.n + c0] = to_bf16(a0);
+        if (c0 + 1u < pc.n) YS[pr0.y * pc.n + c1] = to_bf16(b0);
+        if (cnt >= 2u) {
+            YS[pr1.y * pc.n + c0] = to_bf16(a1);
+            if (c0 + 1u < pc.n) YS[pr1.y * pc.n + c1] = to_bf16(b1);
+        }
+        if (cnt >= 3u) {
+            YS[pr2.y * pc.n + c0] = to_bf16(a2);
+            if (c0 + 1u < pc.n) YS[pr2.y * pc.n + c1] = to_bf16(b2);
+        }
+        if (cnt >= 4u) {
+            YS[pr3.y * pc.n + c0] = to_bf16(a3);
+            if (c0 + 1u < pc.n) YS[pr3.y * pc.n + c1] = to_bf16(b3);
+        }
+    }
+}

@@ -1,7 +1,7 @@
 #version 450
 #include "common.glsl"
 
-// Fused M=2 MoE combine (both tok0 and tok1 in 1 dispatch).
+// Fused M=2 MoE combine (both tok0 and tok1 in 1 dispatch, 128 threads/WG = 64 waves on Adreno 840).
 // Dispatch: (hidden / 128, 2, 1) = (16, 2, 1) with 128 threads/group.
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
@@ -12,7 +12,7 @@ layout(set = 0, binding = 2) buffer OutBuf { uint16_t OUT[]; };        // [2 * h
 layout(push_constant) uniform PC {
     uint hidden;    // 2048
     uint topk;      // 8
-    uint wt_stride; // floats between tok0 and tok1 (PICKS_STRIDE_B / 4 = 64)
+    uint wt_stride; // floats between tok0 and tok1 (PICKS_STRIDE_B / 4 = 32)
 } pc;
 
 void main() {

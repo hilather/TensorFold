@@ -420,6 +420,259 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
     publishStats(0, 0, 0, prefill_toks, prefill_ms, 0, 0, eng.ec.hits -| hits0, eng.ec.misses -| misses0, tok_ns[0..0], eng.ec.perm_pinned_count, eng.ec.slots);
 
     if (eng.has_mtp) {
+        const spec_m_cfg: u32 = blk_sm: {
+            if (!eng.ts_on or !eng.q4_mode or !eng.q4_lm) break :blk_sm 2;
+            if (std.c.getenv("TF_VK_SPEC_M")) |v| {
+                const parsed = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 2;
+                break :blk_sm @max(@as(u32, 2), @min(@as(u32, 4), parsed));
+            }
+            break :blk_sm 2;
+        };
+        const ngram_draft: bool = blk_ng: {
+            if (std.c.getenv("TF_VK_NGRAM_DRAFT")) |v| {
+                const s = std.mem.span(v);
+                if (s.len > 0 and s[0] != '0') break :blk_ng true;
+            }
+            break :blk_ng false;
+        };
+        const spec_gate2: f32 = blk_g2: {
+            if (std.c.getenv("TF_VK_SPEC_GATE2")) |v| {
+                break :blk_g2 std.fmt.parseFloat(f32, std.mem.span(v)) catch 0.0;
+            }
+            break :blk_g2 0.0;
+        };
+        const spec_gate3: f32 = blk_g3: {
+            if (std.c.getenv("TF_VK_SPEC_GATE3")) |v| {
+                break :blk_g3 std.fmt.parseFloat(f32, std.mem.span(v)) catch 0.0;
+            }
+            break :blk_g3 0.0;
+        };
+        const chain_probe: bool = blk_cp: {
+            if (std.c.getenv("TF_VK_CHAIN_PROBE")) |v| {
+                const s = std.mem.span(v);
+                if (s.len > 0 and s[0] != '0') break :blk_cp true;
+            }
+            break :blk_cp false;
+        };
+
+        if (spec_m_cfg > 2) {
+            const ngramFind = struct {
+                fn lookup(pmt: []const u32, gen: []const u32, tail: []const u32) ?u32 {
+                    if (tail.len < 3) return null;
+                    const n_len = @min(@as(usize, 4), tail.len);
+                    const pat = tail[tail.len - n_len ..];
+                    // Search generated history backwards (most recent match first)
+                    if (gen.len > n_len) {
+                        var i: usize = gen.len - n_len;
+                        while (i > 0) {
+                            i -= 1;
+                            if (std.mem.eql(u32, gen[i .. i + n_len], pat)) return gen[i + n_len];
+                        }
+                    }
+                    // Search prompt backwards
+                    if (pmt.len > n_len) {
+                        var i: usize = pmt.len - n_len;
+                        while (i > 0) {
+                            i -= 1;
+                            if (std.mem.eql(u32, pmt[i .. i + n_len], pat)) return pmt[i + n_len];
+                        }
+                    }
+                    return null;
+                }
+            }.lookup;
+
+            var drafts: [3]u32 = .{ draft_tok, 0, 0 };
+            var n_drafts: u32 = if (has_draft and !isEos(draft_tok, eos_im_end, eos_eot)) 1 else 0;
+            if (n_drafts == 1 and spec_m_cfg >= 3 and eng.mtp_pos + 2 < eng.MAX_CTX) {
+                const saved_mp = eng.mtp_pos;
+                const d2 = try eng.mtpDraftSelf(false, drafts[0], false);
+                if (!isEos(d2, eos_im_end, eos_eot)) {
+                    drafts[1] = d2;
+                    n_drafts = 2;
+                    if (spec_m_cfg >= 4 and eng.mtp_pos + 1 < eng.MAX_CTX) {
+                        const d3 = try eng.mtpDraftSelf(false, d2, false);
+                        if (!isEos(d3, eos_im_end, eos_eot)) {
+                            drafts[2] = d3;
+                            n_drafts = 3;
+                        }
+                    }
+                }
+                eng.mtp_pos = saved_mp;
+            }
+
+            var spec_steps: u64 = 0;
+            var spec_toks_emitted: u64 = 0;
+            var accept_hist: [4]u64 = .{ 0, 0, 0, 0 };
+            var m_hist: [3]u64 = .{ 0, 0, 0 }; // steps run at n_tok = 2, 3, 4
+            var ngram_hits: u64 = 0;
+            var spec_mtp_ns: u64 = 0;
+            var spec_step_ns: u64 = 0;
+
+            while (generated.items.len < max_tokens) {
+                if (stopped.load(.acquire)) break;
+                if (isEos(next_tok, eos_im_end, eos_eot)) break;
+                if (think_at == null) if (think_end_id) |te| if (std.mem.indexOfScalar(u32, generated.items, te)) |i| {
+                    think_at = i;
+                    acc_think = eng.mtp_accepted - acc0;
+                    rej_think = eng.mtp_rejected - rej0;
+                };
+
+                try generated.append(a, next_tok);
+                const text0 = try stream_dec.decode(a, generated.items);
+                callback(ctx, text0.ptr, text0.len);
+                t_last = nowNs();
+                if (t_first == 0) t_first = t_last;
+                if (n_tok_ns < tok_ns.len) {
+                    tok_ns[n_tok_ns] = t_last;
+                    n_tok_ns += 1;
+                }
+                publishStats(generated.items.len, t_first, t_last, prefill_toks, prefill_ms, eng.mtp_accepted - acc0, eng.mtp_rejected - rej0, eng.ec.hits -| hits0, eng.ec.misses -| misses0, tok_ns[0..n_tok_ns], eng.ec.perm_pinned_count, eng.ec.slots);
+                if (generated.items.len >= max_tokens) break;
+                if (eng.pos + 2 >= eng.MAX_CTX) break;
+
+                const rem_ctx: u32 = @intCast(eng.MAX_CTX - eng.pos - 1);
+                const rem_tok: u32 = @intCast(max_tokens - generated.items.len);
+                const use_d: u32 = @min(n_drafts, @min(spec_m_cfg - 1, @min(rem_ctx, rem_tok)));
+                if (use_d == 0) {
+                    const pr = try eng.stepPair(next_tok, next_tok, false, true);
+                    if (do_sha) sha.update(std.mem.sliceAsBytes(eng.b_logits.asU16()[0..eng.VOCAB]));
+                    next_tok = pr.id0;
+                    n_drafts = 0;
+                    eng.mtpSaveLastStreams(0);
+                    continue;
+                }
+
+                const toks_in: [4]u32 = .{ next_tok, drafts[0], drafts[1], drafts[2] };
+                const n_tok: u32 = 1 + use_d;
+                m_hist[n_tok - 2] += 1;
+                const max_acc: u32 = @min(n_tok, rem_tok + 1);
+                const t_st0 = nowNs();
+                const sr = try eng.stepSpecM(toks_in, n_tok, max_acc, eos_im_end orelse std.math.maxInt(u32), eos_eot orelse std.math.maxInt(u32));
+                spec_step_ns += nowNs() - t_st0;
+                const k: u32 = sr.accepted; // 1..n_tok
+                spec_steps += 1;
+                spec_toks_emitted += k;
+                accept_hist[k - 1] += 1;
+
+                const logits_all = eng.b_logits.asU16();
+                if (do_sha) {
+                    for (0..k) |ti| {
+                        sha.update(std.mem.sliceAsBytes(logits_all[ti * eng.VOCAB .. (ti + 1) * eng.VOCAB]));
+                    }
+                }
+
+                for (1..k) |ti| {
+                    try generated.append(a, toks_in[ti]);
+                    const txt = try stream_dec.decode(a, generated.items);
+                    callback(ctx, txt.ptr, txt.len);
+                    t_last = nowNs();
+                    if (n_tok_ns < tok_ns.len) {
+                        tok_ns[n_tok_ns] = t_last;
+                        n_tok_ns += 1;
+                    }
+                }
+
+                next_tok = sr.ids[k - 1];
+                const t_mt0 = nowNs();
+                if (!isEos(next_tok, eos_im_end, eos_eot) and generated.items.len + 1 < max_tokens) {
+                    var d1: u32 = 0;
+                    var d1_from_t1 = false;
+                    switch (k) {
+                        1 => {
+                            d1 = try eng.mtpDraft(0, next_tok);
+                            d1_from_t1 = false;
+                        },
+                        2 => {
+                            d1 = try eng.mtpRunPairSlots(0, toks_in[1], 1, next_tok, true);
+                            d1_from_t1 = true;
+                        },
+                        3 => {
+                            try eng.mtpAbsorb(0, toks_in[1]);
+                            d1 = try eng.mtpRunPairSlots(1, toks_in[2], 2, next_tok, true);
+                            d1_from_t1 = true;
+                        },
+                        else => {
+                            _ = try eng.mtpRunPairSlots(0, toks_in[1], 1, toks_in[2], false);
+                            d1 = try eng.mtpRunPairSlots(2, toks_in[3], 3, next_tok, true);
+                            d1_from_t1 = true;
+                        },
+                    }
+                    if (!isEos(d1, eos_im_end, eos_eot)) {
+                        drafts[0] = d1;
+                        n_drafts = 1;
+                        const saved_mp = eng.mtp_pos;
+                        var used_ng2 = false;
+                        const d1_margin = eng.last_draft_margin;
+                        if (spec_m_cfg >= 3 and eng.mtp_pos + 2 < eng.MAX_CTX and d1_margin >= spec_gate2) {
+                            var d2: u32 = 0;
+                            if (ngram_draft and generated.items.len >= 2) {
+                                var tail4 = [4]u32{ generated.items[generated.items.len - 2], generated.items[generated.items.len - 1], next_tok, d1 };
+                                if (ngramFind(ids, generated.items, &tail4)) |ng2| {
+                                    d2 = ng2;
+                                    used_ng2 = true;
+                                    ngram_hits += 1;
+                                }
+                            }
+                            if (!used_ng2) d2 = try eng.mtpDraftSelf(d1_from_t1, d1, false);
+                            const d2_margin = if (used_ng2) 99.0 else eng.last_draft_margin;
+                            if (!isEos(d2, eos_im_end, eos_eot)) {
+                                drafts[1] = d2;
+                                n_drafts = 2;
+                                if (spec_m_cfg >= 4 and eng.mtp_pos + 1 < eng.MAX_CTX and d2_margin >= spec_gate3) {
+                                    var d3: u32 = 0;
+                                    var used_ng3 = false;
+                                    if (ngram_draft and generated.items.len >= 1) {
+                                        var tail4b = [4]u32{ generated.items[generated.items.len - 1], next_tok, d1, d2 };
+                                        if (ngramFind(ids, generated.items, &tail4b)) |ng3| {
+                                            d3 = ng3;
+                                            used_ng3 = true;
+                                            ngram_hits += 1;
+                                        }
+                                    }
+                                    if (!used_ng3) {
+                                        if (used_ng2) {
+                                            // Advance MTP through d1 first so d3 sees d1+d2
+                                            _ = try eng.mtpDraftSelf(d1_from_t1, d1, false);
+                                        }
+                                        d3 = try eng.mtpDraftSelf(false, d2, false);
+                                    }
+                                    if (!isEos(d3, eos_im_end, eos_eot)) {
+                                        drafts[2] = d3;
+                                        n_drafts = 3;
+                                    }
+                                }
+                            }
+                        }
+                        eng.mtp_pos = saved_mp;
+                    } else {
+                        n_drafts = 0;
+                    }
+                } else {
+                    for (1..k) |ti| {
+                        try eng.mtpAbsorb(@intCast(ti - 1), toks_in[ti]);
+                    }
+                    eng.mtpSaveLastStreams(k - 1);
+                    n_drafts = 0;
+                }
+                spec_mtp_ns += nowNs() - t_mt0;
+
+                if (generated.items.len < max_tokens and !isEos(next_tok, eos_im_end, eos_eot)) {
+                    pacer.paceAfterEmit(k, &stopped, &perf.global_pace_tps_bits, {}, perf.monotonicNowNs, perf.posixSleepNs);
+                }
+                t_last = nowNs();
+                publishStats(generated.items.len, t_first, t_last, prefill_toks, prefill_ms, eng.mtp_accepted - acc0, eng.mtp_rejected - rej0, eng.ec.hits -| hits0, eng.ec.misses -| misses0, tok_ns[0..n_tok_ns], eng.ec.perm_pinned_count, eng.ec.slots);
+            }
+            const mean_t: f64 = if (spec_steps > 0) @as(f64, @floatFromInt(spec_toks_emitted)) / @as(f64, @floatFromInt(spec_steps)) else 0.0;
+            const st_ms: f64 = if (spec_steps > 0) @as(f64, @floatFromInt(spec_step_ns)) / @as(f64, @floatFromInt(spec_steps)) / 1e6 else 0.0;
+            const mt_ms: f64 = if (spec_steps > 0) @as(f64, @floatFromInt(spec_mtp_ns)) / @as(f64, @floatFromInt(spec_steps)) / 1e6 else 0.0;
+            std.debug.print("VK_SPEC_M m={d} steps={d} mean_tok_per_step={d:.2} m_hist=[{d},{d},{d}] accept_hist=[{d},{d},{d},{d}] ngram_hits={d} step_ms={d:.1} mtp_ms={d:.1}\n", .{
+                spec_m_cfg, spec_steps, mean_t, m_hist[0], m_hist[1], m_hist[2], accept_hist[0], accept_hist[1], accept_hist[2], accept_hist[3], ngram_hits, st_ms, mt_ms,
+            });
+        } else {
+        var chain_d2: u32 = 0;
+        var has_d2: bool = false;
+        var chain_d2_hit: u64 = 0;
+        var chain_d2_tot: u64 = 0;
         while (generated.items.len < max_tokens) {
             if (stopped.load(.acquire)) break;
             if (isEos(next_tok, eos_im_end, eos_eot)) break;
@@ -462,14 +715,25 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
                     n_tok_ns += 1;
                 }
                 if (do_sha) sha.update(std.mem.sliceAsBytes(logits_all[eng.VOCAB .. 2 * eng.VOCAB]));
+                if (chain_probe and has_d2) {
+                    chain_d2_tot += 1;
+                    if (chain_d2 == pr.id1) chain_d2_hit += 1;
+                }
                 next_tok = pr.id1;
-                try eng.mtpAbsorb(0, pr.id0);
                 if (!isEos(next_tok, eos_im_end, eos_eot) and generated.items.len + 1 < max_tokens) {
-                    draft_tok = try eng.mtpDraft(1, next_tok);
+                    draft_tok = try eng.mtpAbsorbAndDraft(pr.id0, next_tok);
                     has_draft = true;
+                    if (chain_probe and !isEos(draft_tok, eos_im_end, eos_eot)) {
+                        chain_d2 = try eng.mtpDraftSelf(true, draft_tok, true);
+                        has_d2 = true;
+                    } else {
+                        has_d2 = false;
+                    }
                 } else {
+                    try eng.mtpAbsorb(0, pr.id0);
                     eng.mtpSaveLastStreams(1);
                     has_draft = false;
+                    has_d2 = false;
                 }
                 if (generated.items.len < max_tokens and !isEos(next_tok, eos_im_end, eos_eot)) {
                     pacer.paceAfterEmit(2, &stopped, &perf.global_pace_tps_bits, {}, perf.monotonicNowNs, perf.posixSleepNs);
@@ -481,9 +745,16 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
                 if (!isEos(next_tok, eos_im_end, eos_eot) and generated.items.len + 1 < max_tokens) {
                     draft_tok = try eng.mtpDraft(0, next_tok);
                     has_draft = true;
+                    if (chain_probe and !isEos(draft_tok, eos_im_end, eos_eot)) {
+                        chain_d2 = try eng.mtpDraftSelf(false, draft_tok, true);
+                        has_d2 = true;
+                    } else {
+                        has_d2 = false;
+                    }
                 } else {
                     eng.mtpSaveLastStreams(0);
                     has_draft = false;
+                    has_d2 = false;
                 }
                 if (generated.items.len < max_tokens and !isEos(next_tok, eos_im_end, eos_eot)) {
                     pacer.paceAfterEmit(1, &stopped, &perf.global_pace_tps_bits, {}, perf.monotonicNowNs, perf.posixSleepNs);
@@ -491,6 +762,10 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
                 t_last = nowNs();
                 publishStats(generated.items.len, t_first, t_last, prefill_toks, prefill_ms, eng.mtp_accepted - acc0, eng.mtp_rejected - rej0, eng.ec.hits -| hits0, eng.ec.misses -| misses0, tok_ns[0..n_tok_ns], eng.ec.perm_pinned_count, eng.ec.slots);
             }
+        }
+        if (chain_probe) {
+            std.debug.print("VK_CHAIN_PROBE d2_acc={d}/{d} ({d:.1}%)\n", .{ chain_d2_hit, chain_d2_tot, if (chain_d2_tot > 0) @as(f64, @floatFromInt(chain_d2_hit)) * 100.0 / @as(f64, @floatFromInt(chain_d2_tot)) else 0.0 });
+        }
         }
     } else {
         for (0..max_tokens) |step_idx| {

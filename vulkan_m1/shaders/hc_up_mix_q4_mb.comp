@@ -2,6 +2,7 @@
 #include "common.glsl"
 
 // Batched multi-token (4 tokens/WG) fused HC up (Q4 group-64) + hcMix (4 streams -> [2048]).
+// ZERO local arrays (pure vec4 registers -> zero private-memory spill on Adreno 840!).
 // 100% bit-exact with hc_up_mix_q4_m2.comp, runs all n_tok tokens in 1 single dispatch.
 // Dispatch: ((hidden + 3) / 4, (n_tok + 3) / 4, 1) with 64 threads/group.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
@@ -58,65 +59,130 @@ void main() {
     uint G2 = pc.k >> 7u;
     uint half_g = lane >> 3u;
     uint W = pc.streams * pc.hidden;
-    uint low_b[4];
-    for (uint m = 0u; m < 4u; ++m) {
-        low_b[m] = (tok0 + min(m, n_loc - 1u)) * K2;
-    }
 
-    float t0[4]; float t1[4]; float t2[4]; float t3[4];
-    for (uint m = 0u; m < 4u; ++m) { t0[m] = 0.0; t1[m] = 0.0; t2[m] = 0.0; t3[m] = 0.0; }
+    uint lb0 = tok0 * K2;
+    uint lb1 = (tok0 + 1u) * K2;
+    uint lb2 = (tok0 + 2u) * K2;
+    uint lb3 = (tok0 + 3u) * K2;
+
+    vec4 t0 = vec4(0.0), t1 = vec4(0.0), t2 = vec4(0.0), t3 = vec4(0.0);
     uint c0 = j;
     uint c1 = pc.hidden + j;
     uint c2 = 2u * pc.hidden + j;
     uint c3 = 3u * pc.hidden + j;
+    uint r0 = j * 4u, r1 = r0 + 1u, r2 = r0 + 2u, r3 = r0 + 3u;
 
     for (uint g2 = 0u; g2 < G2; ++g2) {
         uint g = (g2 << 1u) + half_g;
         uint x_idx = (g2 << 6u) + (lane << 2u);
         uint w_off = (g2 << 4u) + lane;
 
-        uint gi0 = c0 * G + g;
-        uint w0 = W8[c0 * K8 + w_off]; float sc0 = bf(SC[gi0]), bi0 = bf(BI[gi0]);
-        uint gi1 = c1 * G + g;
-        uint w1 = W8[c1 * K8 + w_off]; float sc1 = bf(SC[gi1]), bi1 = bf(BI[gi1]);
-        uint gi2 = c2 * G + g;
-        uint w2 = W8[c2 * K8 + w_off]; float sc2 = bf(SC[gi2]), bi2 = bf(BI[gi2]);
-        uint gi3 = c3 * G + g;
-        uint w3 = W8[c3 * K8 + w_off]; float sc3 = bf(SC[gi3]), bi3 = bf(BI[gi3]);
+        uint gi0 = r0 * G + g; uint w0 = W8[r0 * K8 + w_off]; float sc0 = bf(SC[gi0]), bi0 = bf(BI[gi0]);
+        uint gi1 = r1 * G + g; uint w1 = W8[r1 * K8 + w_off]; float sc1 = bf(SC[gi1]), bi1 = bf(BI[gi1]);
+        uint gi2 = r2 * G + g; uint w2 = W8[r2 * K8 + w_off]; float sc2 = bf(SC[gi2]), bi2 = bf(BI[gi2]);
+        uint gi3 = r3 * G + g; uint w3 = W8[r3 * K8 + w_off]; float sc3 = bf(SC[gi3]), bi3 = bf(BI[gi3]);
 
-        for (uint m = 0u; m < 4u; ++m) {
-            if (m >= n_loc) break;
-            uint lb = low_b[m] + x_idx;
-            uint x01 = LOW2[lb],      x23 = LOW2[lb + 1u];
-            uint x45 = LOW2[lb + 2u], x67 = LOW2[lb + 3u];
+        {
+            uint lb = lb0 + x_idx;
+            uint x01 = LOW2[lb], x23 = LOW2[lb + 1u], x45 = LOW2[lb + 2u], x67 = LOW2[lb + 3u];
             float a0 = uintBitsToFloat((x01 & 0xffffu) << 16u), a1 = uintBitsToFloat(x01 & 0xffff0000u);
             float a2 = uintBitsToFloat((x23 & 0xffffu) << 16u), a3 = uintBitsToFloat(x23 & 0xffff0000u);
             float a4 = uintBitsToFloat((x45 & 0xffffu) << 16u), a5 = uintBitsToFloat(x45 & 0xffff0000u);
             float a6 = uintBitsToFloat((x67 & 0xffffu) << 16u), a7 = uintBitsToFloat(x67 & 0xffff0000u);
             float asum = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
-
-            t0[m] += dot8_q4(w0, sc0, bi0, asum, a0, a1, a2, a3, a4, a5, a6, a7);
-            t1[m] += dot8_q4(w1, sc1, bi1, asum, a0, a1, a2, a3, a4, a5, a6, a7);
-            t2[m] += dot8_q4(w2, sc2, bi2, asum, a0, a1, a2, a3, a4, a5, a6, a7);
-            t3[m] += dot8_q4(w3, sc3, bi3, asum, a0, a1, a2, a3, a4, a5, a6, a7);
+            t0.x += dot8_q4(w0, sc0, bi0, asum, a0, a1, a2, a3, a4, a5, a6, a7);
+            t1.x += dot8_q4(w1, sc1, bi1, asum, a0, a1, a2, a3, a4, a5, a6, a7);
+            t2.x += dot8_q4(w2, sc2, bi2, asum, a0, a1, a2, a3, a4, a5, a6, a7);
+            t3.x += dot8_q4(w3, sc3, bi3, asum, a0, a1, a2, a3, a4, a5, a6, a7);
+        }
+        if (n_loc >= 2u) {
+            uint lb = lb1 + x_idx;
+            uint x01 = LOW2[lb], x23 = LOW2[lb + 1u], x45 = LOW2[lb + 2u], x67 = LOW2[lb + 3u];
+            float a0 = uintBitsToFloat((x01 & 0xffffu) << 16u), a1 = uintBitsToFloat(x01 & 0xffff0000u);
+            float a2 = uintBitsToFloat((x23 & 0xffffu) << 16u), a3 = uintBitsToFloat(x23 & 0xffff0000u);
+            float a4 = uintBitsToFloat((x45 & 0xffffu) << 16u), a5 = uintBitsToFloat(x45 & 0xffff0000u);
+            float a6 = uintBitsToFloat((x67 & 0xffffu) << 16u), a7 = uintBitsToFloat(x67 & 0xffff0000u);
+            float asum = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
+            t0.y += dot8_q4(w0, sc0, bi0, asum, a0, a1, a2, a3, a4, a5, a6, a7);
+            t1.y += dot8_q4(w1, sc1, bi1, asum, a0, a1, a2, a3, a4, a5, a6, a7);
+            t2.y += dot8_q4(w2, sc2, bi2, asum, a0, a1, a2, a3, a4, a5, a6, a7);
+            t3.y += dot8_q4(w3, sc3, bi3, asum, a0, a1, a2, a3, a4, a5, a6, a7);
+        }
+        if (n_loc >= 3u) {
+            uint lb = lb2 + x_idx;
+            uint x01 = LOW2[lb], x23 = LOW2[lb + 1u], x45 = LOW2[lb + 2u], x67 = LOW2[lb + 3u];
+            float a0 = uintBitsToFloat((x01 & 0xffffu) << 16u), a1 = uintBitsToFloat(x01 & 0xffff0000u);
+            float a2 = uintBitsToFloat((x23 & 0xffffu) << 16u), a3 = uintBitsToFloat(x23 & 0xffff0000u);
+            float a4 = uintBitsToFloat((x45 & 0xffffu) << 16u), a5 = uintBitsToFloat(x45 & 0xffff0000u);
+            float a6 = uintBitsToFloat((x67 & 0xffffu) << 16u), a7 = uintBitsToFloat(x67 & 0xffff0000u);
+            float asum = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
+            t0.z += dot8_q4(w0, sc0, bi0, asum, a0, a1, a2, a3, a4, a5, a6, a7);
+            t1.z += dot8_q4(w1, sc1, bi1, asum, a0, a1, a2, a3, a4, a5, a6, a7);
+            t2.z += dot8_q4(w2, sc2, bi2, asum, a0, a1, a2, a3, a4, a5, a6, a7);
+            t3.z += dot8_q4(w3, sc3, bi3, asum, a0, a1, a2, a3, a4, a5, a6, a7);
+        }
+        if (n_loc >= 4u) {
+            uint lb = lb3 + x_idx;
+            uint x01 = LOW2[lb], x23 = LOW2[lb + 1u], x45 = LOW2[lb + 2u], x67 = LOW2[lb + 3u];
+            float a0 = uintBitsToFloat((x01 & 0xffffu) << 16u), a1 = uintBitsToFloat(x01 & 0xffff0000u);
+            float a2 = uintBitsToFloat((x23 & 0xffffu) << 16u), a3 = uintBitsToFloat(x23 & 0xffff0000u);
+            float a4 = uintBitsToFloat((x45 & 0xffffu) << 16u), a5 = uintBitsToFloat(x45 & 0xffff0000u);
+            float a6 = uintBitsToFloat((x67 & 0xffffu) << 16u), a7 = uintBitsToFloat(x67 & 0xffff0000u);
+            float asum = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
+            t0.w += dot8_q4(w0, sc0, bi0, asum, a0, a1, a2, a3, a4, a5, a6, a7);
+            t1.w += dot8_q4(w1, sc1, bi1, asum, a0, a1, a2, a3, a4, a5, a6, a7);
+            t2.w += dot8_q4(w2, sc2, bi2, asum, a0, a1, a2, a3, a4, a5, a6, a7);
+            t3.w += dot8_q4(w3, sc3, bi3, asum, a0, a1, a2, a3, a4, a5, a6, a7);
         }
     }
 
-    for (uint m = 0u; m < 4u; ++m) {
-        if (m >= n_loc) break;
-        float r0 = xor_reduce16(t0[m]);
-        float r1 = xor_reduce16(t1[m]);
-        float r2 = xor_reduce16(t2[m]);
-        float r3 = xor_reduce16(t3[m]);
+    float f_streams = float(pc.streams);
+    {
+        float v0 = xor_reduce16(t0.x), v1 = xor_reduce16(t1.x), v2 = xor_reduce16(t2.x), v3 = xor_reduce16(t3.x);
         if (lane == 0u) {
-            uint tm = tok0 + m;
-            uint nb = tm * W;
+            uint nb = tok0 * W;
             float s = 0.0;
-            s += cut(cut(tf_sigmoid(bf(to_bf16(r0)))) * bf(NORMED[nb + c0]));
-            s += cut(cut(tf_sigmoid(bf(to_bf16(r1)))) * bf(NORMED[nb + c1]));
-            s += cut(cut(tf_sigmoid(bf(to_bf16(r2)))) * bf(NORMED[nb + c2]));
-            s += cut(cut(tf_sigmoid(bf(to_bf16(r3)))) * bf(NORMED[nb + c3]));
-            MIXED[tm * pc.hidden + j] = to_bf16(s / float(pc.streams));
+            s += cut(cut(tf_sigmoid(bf(to_bf16(v0)))) * bf(NORMED[nb + c0]));
+            s += cut(cut(tf_sigmoid(bf(to_bf16(v1)))) * bf(NORMED[nb + c1]));
+            s += cut(cut(tf_sigmoid(bf(to_bf16(v2)))) * bf(NORMED[nb + c2]));
+            s += cut(cut(tf_sigmoid(bf(to_bf16(v3)))) * bf(NORMED[nb + c3]));
+            MIXED[tok0 * pc.hidden + j] = to_bf16(s / f_streams);
+        }
+    }
+    if (n_loc >= 2u) {
+        float v0 = xor_reduce16(t0.y), v1 = xor_reduce16(t1.y), v2 = xor_reduce16(t2.y), v3 = xor_reduce16(t3.y);
+        if (lane == 0u) {
+            uint tm = tok0 + 1u; uint nb = tm * W;
+            float s = 0.0;
+            s += cut(cut(tf_sigmoid(bf(to_bf16(v0)))) * bf(NORMED[nb + c0]));
+            s += cut(cut(tf_sigmoid(bf(to_bf16(v1)))) * bf(NORMED[nb + c1]));
+            s += cut(cut(tf_sigmoid(bf(to_bf16(v2)))) * bf(NORMED[nb + c2]));
+            s += cut(cut(tf_sigmoid(bf(to_bf16(v3)))) * bf(NORMED[nb + c3]));
+            MIXED[tm * pc.hidden + j] = to_bf16(s / f_streams);
+        }
+    }
+    if (n_loc >= 3u) {
+        float v0 = xor_reduce16(t0.z), v1 = xor_reduce16(t1.z), v2 = xor_reduce16(t2.z), v3 = xor_reduce16(t3.z);
+        if (lane == 0u) {
+            uint tm = tok0 + 2u; uint nb = tm * W;
+            float s = 0.0;
+            s += cut(cut(tf_sigmoid(bf(to_bf16(v0)))) * bf(NORMED[nb + c0]));
+            s += cut(cut(tf_sigmoid(bf(to_bf16(v1)))) * bf(NORMED[nb + c1]));
+            s += cut(cut(tf_sigmoid(bf(to_bf16(v2)))) * bf(NORMED[nb + c2]));
+            s += cut(cut(tf_sigmoid(bf(to_bf16(v3)))) * bf(NORMED[nb + c3]));
+            MIXED[tm * pc.hidden + j] = to_bf16(s / f_streams);
+        }
+    }
+    if (n_loc >= 4u) {
+        float v0 = xor_reduce16(t0.w), v1 = xor_reduce16(t1.w), v2 = xor_reduce16(t2.w), v3 = xor_reduce16(t3.w);
+        if (lane == 0u) {
+            uint tm = tok0 + 3u; uint nb = tm * W;
+            float s = 0.0;
+            s += cut(cut(tf_sigmoid(bf(to_bf16(v0)))) * bf(NORMED[nb + c0]));
+            s += cut(cut(tf_sigmoid(bf(to_bf16(v1)))) * bf(NORMED[nb + c1]));
+            s += cut(cut(tf_sigmoid(bf(to_bf16(v2)))) * bf(NORMED[nb + c2]));
+            s += cut(cut(tf_sigmoid(bf(to_bf16(v3)))) * bf(NORMED[nb + c3]));
+            MIXED[tm * pc.hidden + j] = to_bf16(s / f_streams);
         }
     }
 }
