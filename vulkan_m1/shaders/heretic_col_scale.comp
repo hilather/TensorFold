@@ -1,0 +1,61 @@
+#version 450
+#include "common.glsl"
+
+// Optional Heretic column-norm restoration pre-scaling (only dispatched when .tshe flags request col_scale).
+// Supports:
+//   mode == 0: BF16 [n_vec, dim] scaled by shared f16 vector SCALE[scale_off + d]  (attn input before o_proj/out_proj)
+//   mode == 1: FP32 [n_tok * topk, dim] scaled per-expert by SCALE[scale_off + PICKS[tok*pick_stride + slot]*dim + d]
+//              (ts_on MoE hidden h_e AFTER SiLU and BEFORE ts_rot_mid!)
+//   mode == 2: BF16 [n_tok * topk, dim] scaled per-expert (non-ts MoE act before down_proj)
+//
+// Dispatch:
+//   mode == 1 (FP32): gx = (dim + 127) / 128, gy = n_tok * topk, gz = 1
+//   mode == 0 (BF16): gx = (dim/2 + 127) / 128, gy = n_vec, gz = 1
+//   mode == 2 (BF16): gx = (dim/2 + 127) / 128, gy = n_tok * topk, gz = 1
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer DataBuf { uint DATA[]; };            // FP32 words (mode=1) or packed 2xBF16 (mode=0,2)
+layout(set = 0, binding = 1) readonly buffer ScaleBuf { uint16_t SC[]; }; // IEEE-754 f16 scale table
+layout(set = 0, binding = 2) readonly buffer PickBuf { uint PICKS[]; };   // expert IDs (unused in mode=0)
+
+layout(push_constant) uniform PC {
+    uint dim;         // even for BF16 modes (e.g. 2048, 4096, 512)
+    uint topk;        // 8 (unused in mode=0)
+    uint pick_stride; // uints between tokens (PICKS_STRIDE_B/4 = 64 for M2, 0 for M1)
+    uint scale_off;   // f16 element offset into SC[] for this layer
+    uint mode;        // 0 = BF16 shared, 1 = FP32 per-expert, 2 = BF16 per-expert
+} pc;
+
+float f16_load(uint idx) {
+    return unpackHalf2x16(uint(SC[idx])).x;
+}
+
+void main() {
+    uint row = gl_WorkGroupID.y;
+    uint idx_x = gl_WorkGroupID.x * 128u + gl_LocalInvocationID.x;
+
+    uint sc_row = pc.scale_off;
+    if (pc.mode != 0u) {
+        uint tok = row / pc.topk;
+        uint slot = row % pc.topk;
+        uint e = PICKS[tok * pc.pick_stride + slot];
+        sc_row += e * pc.dim;
+    }
+
+    if (pc.mode == 1u) {
+        if (idx_x >= pc.dim) return;
+        uint g = row * pc.dim + idx_x;
+        float v = uintBitsToFloat(DATA[g]);
+        DATA[g] = floatBitsToUint(v * f16_load(sc_row + idx_x));
+    } else {
+        uint d0 = idx_x * 2u;
+        if (d0 >= pc.dim) return;
+        uint g = row * (pc.dim >> 1u) + idx_x;
+        uint packed = DATA[g];
+        uint16_t lo = uint16_t(packed & 0xffffu);
+        uint16_t hi = uint16_t(packed >> 16u);
+        uint16_t nlo = to_bf16(bf(lo) * f16_load(sc_row + d0));
+        uint16_t nhi = to_bf16(bf(hi) * f16_load(sc_row + d0 + 1u));
+        DATA[g] = uint(nlo) | (uint(nhi) << 16u);
+    }
+}

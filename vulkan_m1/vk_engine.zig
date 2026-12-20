@@ -7,6 +7,7 @@ const tensor_bytes = @import("tensor_bytes.zig");
 const ngram = @import("hybrid_ngram");
 const ple_decode = @import("ple_decode.zig");
 const ts_pack = @import("ts_pack.zig");
+const heretic = @import("heretic_edit.zig");
 pub const dry = @import("dry.zig");
 pub const perf_runtime = @import("perf_runtime.zig");
 
@@ -73,6 +74,9 @@ const c = struct {
     pub const VK_PIPE_TS_ROT_F32: u32 = 59;
     pub const VK_PIPE_TS_GATE_UP_M2: u32 = 60;
     pub const VK_PIPE_TS_DOWN_M2: u32 = 61;
+    pub const VK_PIPE_HERETIC_ATTN_PROJ: u32 = 62;
+    pub const VK_PIPE_HERETIC_MOE_COMBINE: u32 = 63;
+    pub const VK_PIPE_HERETIC_COL_SCALE: u32 = 64;
 
     pub const TfVkSpv = extern struct {
         words: [*]const u32,
@@ -175,6 +179,9 @@ const spv_ts_rot_bf16 align(4) = @embedFile("shaders/spv/ts_rot_bf16.spv").*;
 const spv_ts_rot_f32 align(4) = @embedFile("shaders/spv/ts_rot.spv").*;
 const spv_ts_gate_up_m2 align(4) = @embedFile("shaders/spv/moe_ptq_gate_up_m2.spv").*;
 const spv_ts_down_m2 align(4) = @embedFile("shaders/spv/moe_ptq_down_m2.spv").*;
+const spv_heretic_attn_proj align(4) = @embedFile("shaders/spv/heretic_attn_proj.spv").*;
+const spv_heretic_moe_combine align(4) = @embedFile("shaders/spv/heretic_moe_combine.spv").*;
+const spv_heretic_col_scale align(4) = @embedFile("shaders/spv/heretic_col_scale.spv").*;
 
 fn spv(bytes: anytype, bindings: u32, pc_bytes: u32) c.TfVkSpv {
     return .{ .words = @ptrCast(@alignCast(bytes)), .byte_len = bytes.len, .binding_count = bindings, .pc_bytes = pc_bytes };
@@ -1871,6 +1878,7 @@ fn nowNs() u64 {
 }
 
 const LayerSets = struct {
+    layer_idx: u32 = 0,
     is_linear: bool,
     has_ple: bool,
     s_ple_key: i32 = -1,
@@ -2294,6 +2302,19 @@ const ChunkPrefill = struct {
     s_wb_mb: i32 = -1,
 };
 
+const HereticState = struct {
+    pack: heretic.HereticPack,
+    scale: f32 = 1.0,
+    s_attn_proj: i32 = -1,
+    s_hmx_attn_proj: i32 = -1,
+    s_moe_combine: i32 = -1,
+    s_moe_combine_mb: i32 = -1,
+    s_gdn_col: i32 = -1,
+    s_qsa_col: i32 = -1,
+    s_moe_ts_col: i32 = -1,
+    s_moe_act_col: i32 = -1,
+};
+
 pub fn envCacheMb() ?usize {
     if (std.c.getenv("TF_VK_CACHE_MB")) |env| {
         if (std.fmt.parseInt(usize, std.mem.span(env), 10)) |v| return @max(@as(usize, 256), @min(v, 4608)) else |_| {}
@@ -2451,6 +2472,7 @@ pub const VkQwen4Engine = struct {
     ts_check_left: u32 = 0,
     gp_front_armed: bool = false,
     ts_signs_mid: []i8 = &.{},
+    heretic_state: ?HereticState = null,
     s_combine: i32,
     s_wb: i32,
     s_final_norm: i32,
@@ -2559,6 +2581,9 @@ pub const VkQwen4Engine = struct {
             spv(&spv_ts_rot_f32, 3, 12),
             spv(&spv_ts_gate_up_m2, 6, 16),
             spv(&spv_ts_down_m2, 6, 16),
+            spv(&spv_heretic_attn_proj, 2, 20),
+            spv(&spv_heretic_moe_combine, 6, 32),
+            spv(&spv_heretic_col_scale, 3, 20),
         };
         const vk = c.tf_vk_l0_open(&pipes, pipes.len) orelse return error.VkOpenFailed;
         errdefer c.tf_vk_l0_close(vk);
@@ -2703,6 +2728,7 @@ pub const VkQwen4Engine = struct {
         var ec = try ExpertCache.init(a, vk, cache_mb, MI, D, exp_bits, if (ts_info) |t| t.stride else 0);
         var ts_sets: [4]i32 = @splat(-1);
         var ts_bufs: [2]VkBuf = undefined;
+        var b_ts_h_id: i32 = -1;
         if (ts_info) |t| {
             ec.ts_on = true;
             ec.ts_fd = t.fd;
@@ -2711,6 +2737,7 @@ pub const VkQwen4Engine = struct {
             ec.ts_part_max = t.part_max;
             const b_ts_xr = try VkBuf.alloc(vk, 2 * D * 4);
             const b_ts_h = try VkBuf.alloc(vk, 2 * TK * MI * 4);
+            b_ts_h_id = b_ts_h.id;
             const b_ts_hr = try VkBuf.alloc(vk, 2 * TK * MI * 4);
             const b_ts_sin = try VkBuf.alloc(vk, D);
             const b_ts_smid = try VkBuf.alloc(vk, MI);
@@ -2735,7 +2762,7 @@ pub const VkQwen4Engine = struct {
         for (0..mc.layers) |L| {
             const is_lin = mc.kinds[L] == .linear_attention;
             const has_ple = mc.ple[L];
-            var ls: LayerSets = .{ .is_linear = is_lin, .has_ple = has_ple };
+            var ls: LayerSets = .{ .layer_idx = @intCast(L), .is_linear = is_lin, .has_ple = has_ple };
 
             if (has_ple) {
                 const pk = try loadDenseChunked(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.ple.key_proj.weight", .{L}), W, @intCast(mc.ple_dim), load_scratch, q4_mode);
@@ -3357,6 +3384,61 @@ pub const VkQwen4Engine = struct {
             if (std.c.getenv("TF_VK_TS_CHECK")) |v| eng.ts_check_left = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 3;
             eng.spec_max = 0; // staged speculative loads copy NVFP4 records; not used with ternary slots
         }
+        if (std.c.getenv("TF_VK_HERETIC_EDIT")) |hp| {
+            const hpath = std.mem.span(hp);
+            if (hpath.len > 0) {
+                var hpack = try heretic.loadFile(a, hpath);
+                errdefer hpack.deinit(a);
+                if (hpack.hdr.n_embd != D or hpack.hdr.n_expert != NE) return error.HereticShapeMismatch;
+                const hscale: f32 = if (std.c.getenv("TF_VK_HERETIC_SCALE")) |sv|
+                    std.fmt.parseFloat(f32, std.mem.span(sv)) catch 1.0
+                else
+                    1.0;
+                const b_hu = try VkBuf.alloc(vk, hpack.basis_u.len * 4);
+                @memcpy(b_hu.asF32()[0..hpack.basis_u.len], hpack.basis_u);
+                const b_hra = try VkBuf.alloc(vk, hpack.routed_alpha.len * 4);
+                @memcpy(b_hra.asF32()[0..hpack.routed_alpha.len], hpack.routed_alpha);
+
+                var hs: HereticState = .{
+                    .pack = hpack,
+                    .scale = hscale,
+                    .s_attn_proj = c.tf_vk_l0_make_set(vk, c.VK_PIPE_HERETIC_ATTN_PROJ, &[_]i32{ b_branch.id, b_hu.id }, 2),
+                    .s_moe_combine = c.tf_vk_l0_make_set(vk, c.VK_PIPE_HERETIC_MOE_COMBINE, &[_]i32{ b_moe_ys.id, b_wts.id, b_picks.id, b_hu.id, b_hra.id, b_mlp_out.id }, 6),
+                };
+                if (eng.ck) |k| {
+                    if (k.hmx_on) {
+                        hs.s_hmx_attn_proj = c.tf_vk_l0_make_set(vk, c.VK_PIPE_HERETIC_ATTN_PROJ, &[_]i32{ k.b_hmx_branch.id, b_hu.id }, 2);
+                    }
+                    if (k.s_combine_mb >= 0) {
+                        hs.s_moe_combine_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_HERETIC_MOE_COMBINE, &[_]i32{ k.b_moe_ys_mb.id, k.b_wts_mb.id, k.b_picks_mb.id, b_hu.id, b_hra.id, k.b_sh_out_mb.id }, 6);
+                    }
+                }
+                if (hpack.hdr.hasAttnColScale() and hpack.attn_col_scales.len > 0) {
+                    const b_hac = try VkBuf.alloc(vk, hpack.attn_col_scales.len * 2);
+                    @memcpy(b_hac.asU16()[0..hpack.attn_col_scales.len], hpack.attn_col_scales);
+                    hs.s_gdn_col = c.tf_vk_l0_make_set(vk, c.VK_PIPE_HERETIC_COL_SCALE, &[_]i32{ b_gdn_out.id, b_hac.id, b_picks.id }, 3);
+                    hs.s_qsa_col = c.tf_vk_l0_make_set(vk, c.VK_PIPE_HERETIC_COL_SCALE, &[_]i32{ b_qsa_out.id, b_hac.id, b_picks.id }, 3);
+                }
+                if (hpack.hdr.hasMoeColScale() and hpack.moe_col_scales.len > 0) {
+                    const b_hmc = try VkBuf.alloc(vk, hpack.moe_col_scales.len * 2);
+                    @memcpy(b_hmc.asU16()[0..hpack.moe_col_scales.len], hpack.moe_col_scales);
+                    if (b_ts_h_id >= 0) {
+                        hs.s_moe_ts_col = c.tf_vk_l0_make_set(vk, c.VK_PIPE_HERETIC_COL_SCALE, &[_]i32{ b_ts_h_id, b_hmc.id, b_picks.id }, 3);
+                    }
+                    hs.s_moe_act_col = c.tf_vk_l0_make_set(vk, c.VK_PIPE_HERETIC_COL_SCALE, &[_]i32{ b_moe_act.id, b_hmc.id, b_picks.id }, 3);
+                    if (eng.ck) |*k| k.moe_mb_on = false;
+                }
+                std.debug.print("VK_HERETIC_READY layers={d}..{d} rank={d} scale={d:.3} attn_col={d} moe_col={d}\n", .{
+                    hpack.hdr.start_layer,
+                    hpack.hdr.end_layer,
+                    hpack.hdr.rank,
+                    hscale,
+                    @intFromBool(hpack.hdr.hasAttnColScale()),
+                    @intFromBool(hpack.hdr.hasMoeColScale()),
+                });
+                eng.heretic_state = hs;
+            }
+        }
         try eng.ec.startWorkers(a, dir, &eng.r);
         eng.initHeatAndPin(a, dir);
         var rss_mb: usize = 0;
@@ -3406,6 +3488,7 @@ pub const VkQwen4Engine = struct {
             eng.a.free(k.pin_list);
             eng.a.free(k.n_uniq);
         }
+        if (eng.heretic_state) |*hs| hs.pack.deinit(eng.a);
         if (eng.dry_scratch) |ds| eng.a.destroy(ds);
         eng.ec.deinit(eng.a);
         eng.ple_policy.deinit();
@@ -3468,8 +3551,10 @@ pub const VkQwen4Engine = struct {
             c.tf_vk_l0_dispatch(vk, c.VK_PIPE_GDN_FRONT, ls.s_gdn_front, &pc_gf, @sizeOf(PcGdnFront), eng.CH / 128, 1, 1);
             const pc_gr: PcGdnRecur = .{ .keys = @intCast(eng.mc.key_heads), .values = eng.VH, .gate_sig = @intFromBool(eng.mc.gate == .sigmoid), .norm_mid = @intFromBool(eng.norm_mid_bf16), .eps = eng.mc.eps };
             c.tf_vk_l0_dispatch(vk, c.VK_PIPE_GDN_RECUR, ls.s_gdn_recur, &pc_gr, @sizeOf(PcGdnRecur), eng.VH, 1, 1);
+            eng.dispatchHereticAttnCol(ls, 1);
             const pc_wo: PcQ8 = .{ .n = eng.D, .k = eng.VW, .out_off = 0, .act = 0, .streams = eng.S };
             c.tf_vk_l0_dispatch(vk, eng.p_gemv_sn, ls.s_wout, &pc_wo, @sizeOf(PcQ8), (eng.D + 3) / 4, 1, 1);
+            eng.dispatchHereticAttnProj(ls, 1, 0, false);
         } else {
             const pc_q: PcQ8 = .{ .n = eng.NQ * 2 * eng.HD, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S };
             c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv, ls.s_q, &pc_q, @sizeOf(PcQ8), (eng.NQ * 2 * eng.HD + 15) / 16, 1, 1);
@@ -3482,8 +3567,10 @@ pub const VkQwen4Engine = struct {
             c.tf_vk_l0_dispatch(vk, c.VK_PIPE_QSA_PREP, ls.s_qsa_prep, &pc_qp, @sizeOf(PcQsaPrep), eng.NQ + eng.NKV, 1, 1);
             const pc_qa: PcQsaAttn = .{ .nq = eng.NQ, .nkv = eng.NKV, .hd = eng.HD, .ntok = eng.pos + 1, .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(eng.HD))) };
             c.tf_vk_l0_dispatch(vk, c.VK_PIPE_QSA_ATTN, ls.s_qsa_attn, &pc_qa, @sizeOf(PcQsaAttn), eng.NQ, 1, 1);
+            eng.dispatchHereticAttnCol(ls, 1);
             const pc_wo: PcQ8 = .{ .n = eng.D, .k = eng.NQ * eng.HD, .out_off = 0, .act = 0, .streams = eng.S };
             c.tf_vk_l0_dispatch(vk, eng.p_gemv_sn, ls.s_wout, &pc_wo, @sizeOf(PcQ8), (eng.D + 3) / 4, 1, 1);
+            eng.dispatchHereticAttnProj(ls, 1, 0, false);
         }
 
         const pc_mn: PcWbNorm = .{ .hidden = eng.D, .streams = eng.S, .do_wb = 1, .round_hf = 1, .eps = eng.mc.eps };
@@ -3520,18 +3607,114 @@ pub const VkQwen4Engine = struct {
         c.tf_vk_l0_dispatch_nb(eng.vk, eng.p_sh_gua, ls.s_sh_gua, &pc_sg, @sizeOf(PcShGua), (eng.MI + 7) / 8, 1, 1);
         c.tf_vk_l0_barrier(eng.vk);
         if (eng.ts_on) {
-            eng.tsRecordDown(eng.TK, 1);
+            eng.tsRecordDown(ls.layer_idx, eng.TK, 1);
         } else {
+            eng.dispatchHereticMoeCol(ls.layer_idx, 1, false);
             const pc_md2: PcMoe = .{ .slots = eng.TK, .n = eng.D, .k = eng.MI, .repeat = 1, .w_stride = eng.ec.w_stride, .s_stride = eng.ec.s_stride, .w_off = eng.ec.gate_w + eng.ec.up_w, .s_off = eng.ec.gate_s + eng.ec.up_s, .half_slots = eng.ec.half_slots };
             c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_MOE_NVFP4, eng.s_moe_down, &pc_md2, @sizeOf(PcMoe), (eng.D + 3) / 4, eng.TK, 1);
         }
         const pc_sd: PcQ8 = .{ .n = eng.D, .k = eng.MI, .out_off = 0, .act = 0, .streams = eng.S };
         c.tf_vk_l0_dispatch_nb(eng.vk, eng.p_gemv_sn, ls.s_sh_down, &pc_sd, @sizeOf(PcQ8), (eng.D + 3) / 4, 1, 1);
         c.tf_vk_l0_barrier(eng.vk);
-        const pc_cb: PcComb = .{ .hidden = eng.D, .topk = eng.TK };
-        c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_MOE_COMBINE, eng.s_combine, &pc_cb, @sizeOf(PcComb), eng.D / 128, 1, 1);
+        eng.dispatchMoeCombine(ls.layer_idx, 1, false);
         const pc_wb: PcWb = .{ .hidden = eng.D, .streams = eng.S, .round_hf = 1 };
         c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_WRITEBACK, eng.s_wb, &pc_wb, @sizeOf(PcWb), eng.D / 128, eng.S, 1);
+    }
+
+    const PcHereticAttn = extern struct { hidden: u32, rank: u32, u_off: u32, tok_off: u32, alpha: f32 };
+    const PcHereticMoeComb = extern struct { hidden: u32, topk: u32, rank: u32, wt_stride: u32, pick_stride: u32, u_off: u32, ra_off: u32, scale: f32 };
+    const PcHereticCol = extern struct { dim: u32, topk: u32, pick_stride: u32, scale_off: u32, mode: u32 };
+
+    fn dispatchHereticAttnCol(eng: *VkQwen4Engine, ls: LayerSets, n_tok: u32) void {
+        const hs = &(eng.heretic_state orelse return);
+        if (!hs.pack.hdr.hasAttnColScale()) return;
+        const lo = hs.pack.layerFor(ls.layer_idx) orelse return;
+        const dim: u32 = if (ls.is_linear) eng.VW else eng.NQ * eng.HD;
+        const set_id: i32 = if (ls.is_linear) hs.s_gdn_col else hs.s_qsa_col;
+        if (set_id < 0 or lo.attn_in_dim != dim) return;
+        const pc: PcHereticCol = .{ .dim = dim, .topk = 1, .pick_stride = 0, .scale_off = lo.attn_col_off, .mode = 0 };
+        c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_HERETIC_COL_SCALE, set_id, &pc, @sizeOf(PcHereticCol), ((dim >> 1) + 127) / 128, n_tok, 1);
+    }
+
+    fn applyHereticHmxAttnColCpu(eng: *VkQwen4Engine, ls: LayerSets, a_ptr: [*]u16, m: u32, out_k: u32) void {
+        const hs = &(eng.heretic_state orelse return);
+        if (!hs.pack.hdr.hasAttnColScale()) return;
+        const lo = hs.pack.layerFor(ls.layer_idx) orelse return;
+        if (lo.attn_in_dim != out_k) return;
+        const sc = hs.pack.attn_col_scales[lo.attn_col_off..][0..out_k];
+        for (0..m) |t| {
+            const row = a_ptr[t * out_k ..][0..out_k];
+            for (0..out_k) |d| {
+                row[d] = heretic.f32ToBf16(heretic.bf16ToF32(row[d]) * heretic.f16ToF32(sc[d]));
+            }
+        }
+    }
+
+    fn dispatchHereticAttnProj(eng: *VkQwen4Engine, ls: LayerSets, n_tok: u32, tok_off: u32, use_hmx: bool) void {
+        const hs = &(eng.heretic_state orelse return);
+        const lo = hs.pack.layerFor(ls.layer_idx) orelse return;
+        const set_id = if (use_hmx) hs.s_hmx_attn_proj else hs.s_attn_proj;
+        if (set_id < 0) return;
+        const pc: PcHereticAttn = .{
+            .hidden = eng.D,
+            .rank = hs.pack.hdr.rank,
+            .u_off = lo.u_off,
+            .tok_off = tok_off,
+            .alpha = lo.alpha_attn * hs.scale,
+        };
+        c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_HERETIC_ATTN_PROJ, set_id, &pc, @sizeOf(PcHereticAttn), n_tok, 1, 1);
+    }
+
+    fn dispatchHereticMoeCol(eng: *VkQwen4Engine, layer_idx: u32, n_tok: u32, is_ts_f32: bool) void {
+        const hs = &(eng.heretic_state orelse return);
+        if (!hs.pack.hdr.hasMoeColScale()) return;
+        const lo = hs.pack.layerFor(layer_idx) orelse return;
+        if (lo.moe_ff_dim != eng.MI) return;
+        const set_id = if (is_ts_f32) hs.s_moe_ts_col else hs.s_moe_act_col;
+        if (set_id < 0) return;
+        const pstride: u32 = if (n_tok > 1) PICKS_STRIDE_B / 4 else 0;
+        const pc: PcHereticCol = .{
+            .dim = eng.MI,
+            .topk = eng.TK,
+            .pick_stride = pstride,
+            .scale_off = lo.moe_col_off,
+            .mode = if (is_ts_f32) 1 else 2,
+        };
+        const gx: u32 = if (is_ts_f32) (eng.MI + 127) / 128 else ((eng.MI >> 1) + 127) / 128;
+        c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_HERETIC_COL_SCALE, set_id, &pc, @sizeOf(PcHereticCol), gx, n_tok * eng.TK, 1);
+    }
+
+    fn dispatchMoeCombine(eng: *VkQwen4Engine, layer_idx: u32, n_tok: u32, use_mb: bool) void {
+        if (eng.heretic_state) |*hs| {
+            if (hs.pack.layerFor(layer_idx)) |lo| {
+                const set_id = if (use_mb) hs.s_moe_combine_mb else hs.s_moe_combine;
+                if (set_id >= 0) {
+                    const stride: u32 = if (use_mb or n_tok > 1) PICKS_STRIDE_B / 4 else 0;
+                    const pc: PcHereticMoeComb = .{
+                        .hidden = eng.D,
+                        .topk = eng.TK,
+                        .rank = hs.pack.hdr.rank,
+                        .wt_stride = stride,
+                        .pick_stride = stride,
+                        .u_off = lo.u_off,
+                        .ra_off = lo.ra_off,
+                        .scale = hs.scale,
+                    };
+                    c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_HERETIC_MOE_COMBINE, set_id, &pc, @sizeOf(PcHereticMoeComb), n_tok, 1, 1);
+                    return;
+                }
+            }
+        }
+        if (use_mb) {
+            const pc_cb_mb: PcCombM2 = .{ .hidden = eng.D, .topk = eng.TK, .wt_stride = PICKS_STRIDE_B / 4 };
+            c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_MOE_COMBINE_M2, eng.ck.?.s_combine_mb, &pc_cb_mb, @sizeOf(PcCombM2), eng.D / 128, n_tok, 1);
+        } else if (n_tok > 1) {
+            const pc_cb: PcCombM2 = .{ .hidden = eng.D, .topk = eng.TK, .wt_stride = PICKS_STRIDE_B / 4 };
+            c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_MOE_COMBINE_M2, eng.s_combine_m2, &pc_cb, @sizeOf(PcCombM2), eng.D / 128, n_tok, 1);
+        } else {
+            const pc_cb: PcComb = .{ .hidden = eng.D, .topk = eng.TK };
+            c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_MOE_COMBINE, eng.s_combine, &pc_cb, @sizeOf(PcComb), eng.D / 128, 1, 1);
+        }
     }
 
     // Ternary experts: rotation of the expert input, gate/up + SiLU, rotation of the SiLU product, down, for
@@ -3546,8 +3729,10 @@ pub const VkQwen4Engine = struct {
         const pg: PcTsM2 = .{ .n_uniq = @intCast(n_uniq), .topk = eng.TK, .n = eng.MI, .k = eng.D };
         c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_TS_GATE_UP_M2, eng.s_ts_gu, &pg, @sizeOf(PcTsM2), (eng.MI + 3) / 4, @intCast(n_uniq), 1);
     }
-    fn tsRecordDown(eng: *VkQwen4Engine, n_uniq: usize, vectors: u32) void {
+    fn tsRecordDown(eng: *VkQwen4Engine, layer_idx: u32, n_uniq: usize, vectors: u32) void {
         const vk = eng.vk;
+        // Optional Heretic column-norm restoration scales h_e BEFORE rot_mid!
+        eng.dispatchHereticMoeCol(layer_idx, vectors, true);
         const pr: PcTsRot = .{ .len = eng.MI, .n = eng.ts_rot_mid, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, @floatFromInt(eng.ts_rot_mid))) };
         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_TS_ROT_F32, eng.s_ts_rot_mid, &pr, @sizeOf(PcTsRot), eng.MI / eng.ts_rot_mid, vectors * eng.TK, 1);
         const pd: PcTsM2 = .{ .n_uniq = @intCast(n_uniq), .topk = eng.TK, .n = eng.D, .k = eng.MI };
@@ -3666,16 +3851,16 @@ pub const VkQwen4Engine = struct {
         c.tf_vk_l0_barrier(eng.vk);
         if (gpuProfOn()) c.tf_vk_l0_ts(eng.vk, 1);
         if (eng.ts_on) {
-            eng.tsRecordDown(n_uniq, 2);
+            eng.tsRecordDown(ls.layer_idx, n_uniq, 2);
         } else {
+            eng.dispatchHereticMoeCol(ls.layer_idx, 2, false);
             const pc_md_m2: PcMoeM2 = .{ .n_uniq = @intCast(n_uniq), .topk = eng.TK, .n = eng.D, .k = eng.MI, .w_stride = eng.ec.w_stride, .s_stride = eng.ec.s_stride, .w_off = eng.ec.gate_w + eng.ec.up_w, .s_off = eng.ec.gate_s + eng.ec.up_s, .half_slots = eng.ec.half_slots };
             c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_MOE_NVFP4_M2, eng.s_moe_down_m2, &pc_md_m2, @sizeOf(PcMoeM2), (eng.D + 15) / 16, @intCast(n_uniq), 1);
         }
         const pc_sd: PcQ8M2 = .{ .n = eng.D, .k = eng.MI, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.D };
         c.tf_vk_l0_dispatch_nb(eng.vk, eng.p_gemv_m2, ls.s_sh_down, &pc_sd, @sizeOf(PcQ8M2), (eng.D + 15) / 16, 1, 1);
         c.tf_vk_l0_barrier(eng.vk);
-        const pc_cb: PcCombM2 = .{ .hidden = eng.D, .topk = eng.TK, .wt_stride = PICKS_STRIDE_B / 4 };
-        c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_MOE_COMBINE_M2, eng.s_combine_m2, &pc_cb, @sizeOf(PcCombM2), eng.D / 128, 2, 1);
+        eng.dispatchMoeCombine(ls.layer_idx, 2, false);
         const pc_wb: PcWbM2 = .{ .hidden = eng.D, .streams = eng.S, .round_hf = 1, .inj_stride = INJ_STRIDE_B / 2 };
         c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_WRITEBACK_M2, eng.s_wb_m2, &pc_wb, @sizeOf(PcWbM2), eng.D / 128, eng.S, 2);
     }
@@ -3686,8 +3871,7 @@ pub const VkQwen4Engine = struct {
         c.tf_vk_l0_dispatch(eng.vk, eng.p_sh_gua, ls.s_sh_gua, &pc_sg, @sizeOf(PcShGua), (eng.MI + 7) / 8, 1, 1);
         const pc_sd: PcQ8 = .{ .n = eng.D, .k = eng.MI, .out_off = 0, .act = 0, .streams = eng.S };
         c.tf_vk_l0_dispatch(eng.vk, eng.p_gemv_sn, ls.s_sh_down, &pc_sd, @sizeOf(PcQ8), (eng.D + 3) / 4, 1, 1);
-        const pc_cb: PcComb = .{ .hidden = eng.D, .topk = eng.TK };
-        c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_MOE_COMBINE, eng.s_combine, &pc_cb, @sizeOf(PcComb), eng.D / 128, 1, 1);
+        eng.dispatchMoeCombine(ls.layer_idx, 1, false);
         const pc_wb: PcWb = .{ .hidden = eng.D, .streams = eng.S, .round_hf = 1 };
         c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_WRITEBACK, eng.s_wb, &pc_wb, @sizeOf(PcWb), eng.D / 128, eng.S, 1);
     }
@@ -3703,8 +3887,7 @@ pub const VkQwen4Engine = struct {
         c.tf_vk_l0_barrier(eng.vk);
         const pc_sd: PcQ8M2 = .{ .n = eng.D, .k = eng.MI, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.D };
         c.tf_vk_l0_dispatch(eng.vk, eng.p_gemv_m2, ls.s_sh_down, &pc_sd, @sizeOf(PcQ8M2), (eng.D + 15) / 16, 1, 1);
-        const pc_cb: PcCombM2 = .{ .hidden = eng.D, .topk = eng.TK, .wt_stride = PICKS_STRIDE_B / 4 };
-        c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_MOE_COMBINE_M2, eng.s_combine_m2, &pc_cb, @sizeOf(PcCombM2), eng.D / 128, 2, 1);
+        eng.dispatchMoeCombine(ls.layer_idx, 2, false);
         const pc_wb: PcWbM2 = .{ .hidden = eng.D, .streams = eng.S, .round_hf = 1, .inj_stride = INJ_STRIDE_B / 2 };
         c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_WRITEBACK_M2, eng.s_wb_m2, &pc_wb, @sizeOf(PcWbM2), eng.D / 128, eng.S, 2);
     }
@@ -4011,8 +4194,10 @@ pub const VkQwen4Engine = struct {
             c.tf_vk_l0_dispatch(vk, c.VK_PIPE_GDN_FRONT_M2, ls.s_gdn_front, &pc_gf, @sizeOf(PcGdnFrontM2), eng.CH / 128, 1, 1);
             const pc_gr: PcGdnRecurM2 = .{ .keys = @intCast(eng.mc.key_heads), .values = eng.VH, .gate_sig = @intFromBool(eng.mc.gate == .sigmoid), .norm_mid = @intFromBool(eng.norm_mid_bf16), .eps = eng.mc.eps, .cur_bank = eng.cur_bank, .x_stride = eng.PW_STRIDE };
             c.tf_vk_l0_dispatch(vk, c.VK_PIPE_GDN_RECUR_M2, ls.s_gdn_recur, &pc_gr, @sizeOf(PcGdnRecurM2), eng.VH, 1, 1);
+            eng.dispatchHereticAttnCol(ls, 2);
             const pc_wo: PcQ8M2 = .{ .n = eng.D, .k = eng.VW, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.D };
             c.tf_vk_l0_dispatch(vk, eng.p_gemv_m2, ls.s_wout, &pc_wo, @sizeOf(PcQ8M2), (eng.D + 15) / 16, 1, 1);
+            eng.dispatchHereticAttnProj(ls, 2, 0, false);
         } else {
             const pc_q: PcQ8M2 = .{ .n = eng.NQ * 2 * eng.HD, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.QSA_PW };
             c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv_m2, ls.s_q, &pc_q, @sizeOf(PcQ8M2), (eng.NQ * 2 * eng.HD + 15) / 16, 1, 1);
@@ -4032,8 +4217,10 @@ pub const VkQwen4Engine = struct {
             c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_QSA_ATTN, ls.s_qsa_attn, &pc_qa0, @sizeOf(PcQsaAttn), eng.NQ, 1, 1);
             c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_QSA_ATTN, ls.s_qsa_attn_t1, &pc_qa1, @sizeOf(PcQsaAttn), eng.NQ, 1, 1);
             c.tf_vk_l0_barrier(vk);
+            eng.dispatchHereticAttnCol(ls, 2);
             const pc_wo: PcQ8M2 = .{ .n = eng.D, .k = eng.NQ * eng.HD, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.D };
             c.tf_vk_l0_dispatch(vk, eng.p_gemv_m2, ls.s_wout, &pc_wo, @sizeOf(PcQ8M2), (eng.D + 15) / 16, 1, 1);
+            eng.dispatchHereticAttnProj(ls, 2, 0, false);
         }
 
         if (gp) c.tf_vk_l0_ts(vk, 5);
@@ -4995,6 +5182,7 @@ pub const VkQwen4Engine = struct {
                         const ta4_0: u64 = if (do_prof) nowNs() else 0;
                         const a_ptr = ck.b_hmx_attn_out.asU16().ptr + @as(usize, r0) * out_k;
                         const c_ptr = ck.b_hmx_branch.asU16().ptr + @as(usize, r0) * eng.D;
+                        eng.applyHereticHmxAttnColCpu(ls, a_ptr, m, out_k);
                         if (c.tf_hmx_gemm_q4_bf16(a_ptr, out_k, ls.hmx_wout, c_ptr, eng.D, 0, m, out_k, eng.D) != 0) return error.HmxGemmFailed;
                         const ta5_0: u64 = if (do_prof) nowNs() else 0;
                         if (do_prof) t_a4_ns += ta5_0 - ta4_0;
@@ -5007,6 +5195,7 @@ pub const VkQwen4Engine = struct {
                             gpu_in_flight = false;
                         }
                         if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
+                        eng.dispatchHereticAttnProj(ls, m, r0, true);
                         const pc_mn: PcWbNormM2 = .{ .hidden = eng.D, .streams = eng.S, .do_wb = 1, .round_hf = 1, .eps = eng.mc.eps, .inj_stride = INJ_STRIDE_B / 2, .tok_off = r0 };
                         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_HC_WB_NORM_M2, ls.s_mlp_wbnorm_mb, &pc_mn, @sizeOf(PcWbNormM2), eng.S, m, 1);
                         const pc_md: PcQ4SnMb = .{ .n = eng.LR, .k = eng.W, .out_off = 0, .act = 1, .streams = eng.S, .y_stride = eng.LR, .n_tok = m, .tok_off = r0 };
@@ -5037,12 +5226,14 @@ pub const VkQwen4Engine = struct {
                     if (do_prof) t_a5_ns += nowNs() - ta5_end0;
                 } else {
                 // A4 (Hexagon v81 HMX Q4->FP16): batched out_proj -> b_hmx_branch[n_tok, D]
+                eng.applyHereticHmxAttnColCpu(ls, ck.b_hmx_attn_out.asU16().ptr, n_tok, out_k);
                 if (c.tf_hmx_gemm_q4_bf16(ck.b_hmx_attn_out.asU16().ptr, out_k, ls.hmx_wout, ck.b_hmx_branch.asU16().ptr, eng.D, 0, n_tok, out_k, eng.D) != 0) return error.HmxGemmFailed;
 
                 // A5 (GPU): Attn writeback + MLP HC mix + Router -> snapshot
                 const tp4: u64 = if (do_prof) nowNs() else 0;
                 t_a4_ns += tp4 - tp3;
                 if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
+                eng.dispatchHereticAttnProj(ls, n_tok, 0, true);
                 if (!ls.has_ple and ck.hc_mb_on) {
                     const pc_mn: PcWbNormM2 = .{ .hidden = eng.D, .streams = eng.S, .do_wb = 1, .round_hf = 1, .eps = eng.mc.eps, .inj_stride = INJ_STRIDE_B / 2 };
                     c.tf_vk_l0_dispatch(vk, c.VK_PIPE_HC_WB_NORM_M2, ls.s_mlp_wbnorm_mb, &pc_mn, @sizeOf(PcWbNormM2), eng.S, n_tok, 1);
@@ -5284,8 +5475,7 @@ pub const VkQwen4Engine = struct {
             }
                         gpu_in_flight = true;
                     } else {
-                        const pc_cb_mb: PcCombM2 = .{ .hidden = eng.D, .topk = eng.TK, .wt_stride = PICKS_STRIDE_B / 4 };
-                        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_MOE_COMBINE_M2, ck.s_combine_mb, &pc_cb_mb, @sizeOf(PcCombM2), eng.D / 128, n_tok_c, 1);
+                        eng.dispatchMoeCombine(ls.layer_idx, n_tok_c, true);
                         const pc_wb_mb: PcWbM2 = .{ .hidden = eng.D, .streams = eng.S, .round_hf = 1, .inj_stride = INJ_STRIDE_B / 2 };
                         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_WRITEBACK_M2, ck.s_wb_mb, &pc_wb_mb, @sizeOf(PcWbM2), eng.D / 128, eng.S, n_tok_c);
                         const tgw1: u64 = if (do_prof) nowNs() else 0;
@@ -5438,8 +5628,7 @@ pub const VkQwen4Engine = struct {
                         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_SHARED_GUA_Q4_MB, ls.s_sh_gua_mb, &pc_sg_mb, @sizeOf(PcShGuaMb), (eng.MI + 3) / 4, (n_tok_c + 3) / 4, 1);
                         const pc_sd_mb: PcQ4SnMb = .{ .n = eng.D, .k = eng.MI, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.D, .n_tok = n_tok_c };
                         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_Q4_GEMV_SN_MB, ls.s_sh_down_mb, &pc_sd_mb, @sizeOf(PcQ4SnMb), (eng.D + 15) / 16, (n_tok_c + 3) / 4, 1);
-                        const pc_cb_mb: PcCombM2 = .{ .hidden = eng.D, .topk = eng.TK, .wt_stride = PICKS_STRIDE_B / 4 };
-                        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_MOE_COMBINE_M2, ck.s_combine_mb, &pc_cb_mb, @sizeOf(PcCombM2), eng.D / 128, n_tok_c, 1);
+                        eng.dispatchMoeCombine(ls.layer_idx, n_tok_c, true);
                         const pc_wb_mb: PcWbM2 = .{ .hidden = eng.D, .streams = eng.S, .round_hf = 1, .inj_stride = INJ_STRIDE_B / 2 };
                         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_WRITEBACK_M2, ck.s_wb_mb, &pc_wb_mb, @sizeOf(PcWbM2), eng.D / 128, eng.S, n_tok_c);
                     } else {
@@ -5448,6 +5637,7 @@ pub const VkQwen4Engine = struct {
                             const sb = u * ck.snap_stride;
                             eng.copyBytes(ck.s_rest_h, sb, 0, ck.h_bytes);
                             eng.copyBytes(ck.s_rest_mixed, sb + ck.off_mixed, 0, ck.sz_mixed);
+                            if (eng.heretic_state != null) eng.copyBytes(ck.s_rest_picks, sb + ck.off_picks, 0, ck.sz_picks);
                             eng.copyBytes(ck.s_rest_wts, sb + ck.off_wts, 0, ck.sz_picks);
                             eng.copyBytes(ck.s_rest_inj, sb + ck.off_inj, 0, ck.sz_inj);
                             eng.copyBytes(ck.s_moe_ys_in, u * unit_ys_bytes, 0, unit_ys_bytes);
