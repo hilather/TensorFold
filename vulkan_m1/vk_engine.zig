@@ -541,6 +541,8 @@ const TsPackInfo = struct {
     signs_in: []i8,
     signs_mid: []i8,
     source_sig: [32]u8,
+    /// No two-plane record: the whole expert cache can go to the one-plane pool.
+    all_one_plane: bool = false,
 };
 
 fn openTsPack(a: std.mem.Allocator, d_model: u32, d_ff: u32, n_exp: u32) !?TsPackInfo {
@@ -569,6 +571,8 @@ fn openTsPack(a: std.mem.Allocator, d_model: u32, d_ff: u32, n_exp: u32) !?TsPac
     errdefer a.free(ents);
     @memset(ents, .{ .off = 0, .gu = 0, .dn = 0, .two = false });
     var rec_max: usize = 0;
+    var rec_max_one: usize = 0;
+    var n_two: usize = 0;
     var part_max: usize = 0;
     for (0..n) |i| {
         const e = try ts_pack.parseEntry(&h, idx, i);
@@ -581,6 +585,8 @@ fn openTsPack(a: std.mem.Allocator, d_model: u32, d_ff: u32, n_exp: u32) !?TsPac
         if (e.gate_up_bytes % 4096 != 0 or e.down_bytes % 4096 != 0) return error.TsPackAlign;
         ents[i] = .{ .off = e.off, .gu = e.gate_up_bytes, .dn = e.down_bytes, .two = two };
         rec_max = @max(rec_max, e.recordBytes());
+        if (one) rec_max_one = @max(rec_max_one, e.recordBytes());
+        if (two) n_two += 1;
         part_max = @max(part_max, @max(e.gate_up_bytes, e.down_bytes));
     }
     const signs_in = try a.alloc(i8, d_model);
@@ -600,13 +606,16 @@ fn openTsPack(a: std.mem.Allocator, d_model: u32, d_ff: u32, n_exp: u32) !?TsPac
         .fd = fd,
         .dir_fd = if (dfd >= 0) dfd else fd,
         .ents = ents,
-        .stride = @intCast((rec_max + 4095) & ~@as(usize, 4095)),
+        // The 1-plane pool's slot stride is half of this (ExpertCache.init), so it must hold the largest 1-plane
+        // record: an all-ptq1_0 pack has rec_max = one 1-plane record, and stride/2 would overlap slots.
+        .stride = @intCast((@max(rec_max, 2 * rec_max_one) + 4095) & ~@as(usize, 4095)),
         .part_max = part_max,
         .rot_in = rin,
         .rot_mid = rmid,
         .signs_in = signs_in,
         .signs_mid = signs_mid,
         .source_sig = h.source_sig,
+        .all_one_plane = n_two == 0,
     };
 }
 
@@ -1603,7 +1612,7 @@ const ExpertCache = struct {
         }
     }
 
-    fn init(a: std.mem.Allocator, vk: *anyopaque, cache_mb: usize, mi: u32, d: u32, exp_bits: u8, ts_stride: u32) !ExpertCache {
+    fn init(a: std.mem.Allocator, vk: *anyopaque, cache_mb: usize, mi: u32, d: u32, exp_bits: u8, ts_stride: u32, all_one_plane: bool) !ExpertCache {
         const gate_w: u32 = (mi * (d / 8)) * @as(u32, exp_bits);
         const up_w: u32 = gate_w;
         const down_w: u32 = (d * (mi / 8)) * @as(u32, exp_bits);
@@ -1624,12 +1633,15 @@ const ExpertCache = struct {
             // Split cache_mb into 89% 2-plane full slots (b_w0 + b_w1 + b_w3, hot experts) and
             // 11% 1-plane half slots (b_w2, matching the model's exact 80/20 slot ratio!).
             const total_bytes: usize = cache_mb * 1024 * 1024;
-            const p2_target: usize = (total_bytes * 89) / 100;
+            // A pack with no two-plane experts keeps only a token two-plane pool and gives the rest to one-plane slots.
+            const p2_target: usize = if (all_one_plane) 0 else (total_bytes * 89) / 100;
             const want_p2: u32 = @intCast(@max(@as(usize, 16), p2_target / per_slot));
             slots_p2 = @min(want_p2, max_slots_p2);
             const used_p2: usize = @as(usize, slots_p2) * per_slot;
             const rem_bytes: usize = if (total_bytes > used_p2) total_bytes - used_p2 else 0;
-            const max_p1_ssbo: u32 = @min(@as(u32, 2200), @as(u32, @intCast((@as(usize, 2040) * 1024 * 1024) / w_stride_p1)));
+            const p1_ssbo_cap: u32 = @intCast((@as(usize, 2040) * 1024 * 1024) / w_stride_p1);
+            // One b_w2 buffer holds the one-plane pool, so it is capped at about 2 GB (~3,100 slots of 672 KB).
+            const max_p1_ssbo: u32 = if (all_one_plane) p1_ssbo_cap else @min(@as(u32, 2200), p1_ssbo_cap);
             const per_slot_p1: usize = @as(usize, w_stride_p1) + @as(usize, s_stride) + 12;
             const want_p1: u32 = @intCast(@max(@as(usize, 16), rem_bytes / per_slot_p1));
             slots_p1 = @min(want_p1, max_p1_ssbo);
@@ -3747,7 +3759,7 @@ pub const VkQwen4Engine = struct {
 
         const ts_info = try openTsPack(a, D, MI, NE);
         if (ts_info != null and exp_bits != 4) return error.TsPackNeedsDefaultBits;
-        var ec = try ExpertCache.init(a, vk, cache_mb, MI, D, exp_bits, if (ts_info) |t| t.stride else 0);
+        var ec = try ExpertCache.init(a, vk, cache_mb, MI, D, exp_bits, if (ts_info) |t| t.stride else 0, if (ts_info) |t| t.all_one_plane else false);
         var ts_sets: [10]i32 = @splat(-1);
         var ts_bufs: [2]VkBuf = undefined;
         var spec_tile_bufs: [4]VkBuf = undefined;
