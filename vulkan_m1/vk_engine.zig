@@ -704,6 +704,10 @@ const ExpertCache = struct {
     cur_gen: u32 = 0,
     done_cnt: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     io_err: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    // Prefetch reads left running on the workers (TF_VK_PF_ASYNC=1): their job count, 0 when none.
+    // Everything that queues jobs or decides slots waits for them first (asyncWait).
+    async_n: usize = 0,
+    pf_async: bool = false,
     gen: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     n_bg: usize = 7,
@@ -1097,6 +1101,7 @@ const ExpertCache = struct {
     }
 
     fn stopWorkers(ec: *ExpertCache, a: std.mem.Allocator) void {
+        ec.asyncWait();
         ec.stop.store(true, .release);
         _ = ec.gen.fetchAdd(1, .release);
         futexWakeAll(&ec.gen);
@@ -1486,7 +1491,14 @@ const ExpertCache = struct {
         return perf_runtime.pickEvictVictimLfu(ec.slots, ec.slot_key, &ec.heat, ec.pinned, ec.perm_pinned, prot, ec.heat_here);
     }
 
+    fn asyncWait(ec: *ExpertCache) void {
+        if (ec.async_n == 0) return;
+        while (ec.done_cnt.load(.acquire) < ec.async_n) std.atomic.spinLoopHint();
+        ec.async_n = 0;
+    }
+
     inline fn enqueueExpert(ec: *ExpertCache, layer: usize, eid: u32, pslot: usize, is_stage: bool, n_jobs: *usize) void {
+        if (ec.async_n != 0) ec.asyncWait();
         if (ec.ts_on) {
             // Two direct reads per ternary record (gate_up part, down part), so one expert uses two queue slots.
             ec.miss_jobs[n_jobs.*] = .{ .layer = layer, .eid = eid, .pslot = pslot, .proj_idx = 0, .chunk_idx = 253, .is_stage = is_stage };
@@ -1510,6 +1522,7 @@ const ExpertCache = struct {
     }
 
     fn demand8(ec: *ExpertCache, r: *reader_mod.Reader, layer: usize, picks: []const u32) !void {
+        ec.asyncWait();
         ec.ageHeat(layer);
         var protected: [8]i32 = @splat(-1);
         for (picks, 0..) |eid, i| {
@@ -1567,6 +1580,7 @@ const ExpertCache = struct {
     }
 
     fn demandUnionM2(ec: *ExpertCache, r: *reader_mod.Reader, layer: usize, picks0: []const u32, picks1: []const u32) !usize {
+        ec.asyncWait();
         ec.ageHeat(layer);
         var uniq_eids: [16]u32 = undefined;
         var uniq_s0: [16]u32 = @splat(0xffffffff);
@@ -1640,6 +1654,7 @@ const ExpertCache = struct {
     // pins its slot until unpin(). `counts[eid]` is how many tokens of the chunk picked it (heat only).
     // Reads go out in batches that fit miss_jobs, so one call can load the whole layer union.
     fn demandChunk(ec: *ExpertCache, r: *reader_mod.Reader, layer: usize, eids: []const u32, counts: []const u16, pin_list: []i32) !usize {
+        ec.asyncWait();
         ec.ageHeat(layer);
         ec.stage_count = 0;
         var n_pin: usize = 0;
@@ -1695,6 +1710,7 @@ const ExpertCache = struct {
 
     fn prefetchNextM2(ec: *ExpertCache, r: *reader_mod.Reader, next_layer: usize, pf0: []const u32, pf1: []const u32, max_pf: usize) void {
         if (max_pf == 0) return;
+        ec.asyncWait();
         var pf_prot: [32]i32 = @splat(-1);
         var pcnt: usize = ec.last_protected_m2_cnt;
         for (0..pcnt) |i| pf_prot[i] = ec.last_protected_m2[i];
@@ -1761,10 +1777,32 @@ const ExpertCache = struct {
             n_pf += 1;
             ec.loads += 1;
         }
-        ec.runJobs(r, n_jobs) catch {};
+        if (ec.pf_async) ec.runJobsAsync(r, n_jobs) else ec.runJobs(r, n_jobs) catch {};
+    }
+
+    // Hand the queued jobs to the workers and return; asyncWait collects them. Prefetch only: its read
+    // errors are ignored, as runJobs' are for prefetch.
+    fn runJobsAsync(ec: *ExpertCache, r: *reader_mod.Reader, n_jobs: usize) void {
+        if (n_jobs == 0) return;
+        if (ec.n_bg == 0 or n_jobs == 1) {
+            ec.runJobs(r, n_jobs) catch {};
+            return;
+        }
+        ec.io_err.store(0, .release);
+        const nj32: u32 = @intCast(n_jobs);
+        ec.cur_gen +%= 1;
+        if (ec.cur_gen == 0) ec.cur_gen = 1;
+        const g = ec.cur_gen;
+        ec.n_jobs.store(nj32, .release);
+        ec.done_cnt.store(0, .release);
+        ec.job_state.store((@as(u64, g) << 32) | 0, .release);
+        ec.gen.store(g, .release);
+        futexWakeAll(&ec.gen);
+        ec.async_n = n_jobs;
     }
 
     fn runJobs(ec: *ExpertCache, r: *reader_mod.Reader, n_jobs: usize) !void {
+        ec.asyncWait();
         if (n_jobs == 0) return;
         ec.io_err.store(0, .release);
         if (ec.n_bg == 0 or n_jobs == 1) {
@@ -3346,6 +3384,7 @@ pub const VkQwen4Engine = struct {
                 }
             }
         }
+        if (std.c.getenv("TF_VK_PF_ASYNC")) |ev| eng.ec.pf_async = std.mem.span(ev).len > 0 and std.mem.span(ev)[0] == '1';
         if (stepTimingOn()) std.debug.print("VK_DIMS D={d} W={d} S={d} LR={d} CH={d} VW={d} VH={d} NQ={d} NKV={d} HD={d} MI={d} NE={d} TK={d} VOCAB={d} ple_dim={d}\n", .{ eng.D, eng.W, eng.S, eng.LR, eng.CH, eng.VW, eng.VH, eng.NQ, eng.NKV, eng.HD, eng.MI, eng.NE, eng.TK, eng.VOCAB, eng.mc.ple_dim });
         std.debug.print("VK_ENGINE_READY layers={d} cache_slots={d} cache_mb={d} rss_mb={d} swap_mb={d} max_ctx={d} mtp={d} q4={d} exp_bits={d} pf={d} chunks={d} evict={s} prefill_chunk={d} hmx_prefill={d}\n", .{ eng.mc.layers, eng.ec.slots, cache_mb, rss_mb, swap_mb, MAX_CTX, @intFromBool(want_mtp), @intFromBool(q4_mode), exp_bits, pf_max, eng.ec.io_chunks, if (eng.ec.evict_lfu) "lfu" else "lru", if (eng.ck) |k| k.max_tok else 0, @intFromBool(eng.hmx_prefill) });
         return eng;
