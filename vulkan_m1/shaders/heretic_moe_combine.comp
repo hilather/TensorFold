@@ -1,0 +1,108 @@
+#version 450
+#include "common.glsl"
+
+// Fused MoE combine + shared expert + exact Heretic directional edit via dual-weighted sum:
+//   s0 = sum_{s=0..topk-1} w_s * YS[s]
+//   s1 = sum_{s=0..topk-1} (w_s * RA[picks[s]]) * YS[s]
+//   OUT = to_bf16(s0 - scale * U * (U^T * s1) + w_shared * bf(OUT))
+// Reads YS once (same VRAM traffic as moe_combine_shared), zero extra dispatches, works for M=1, M=2, and MB.
+// Dispatch: (n_tok, 1, 1) with 256 threads/group (subgroup-size-independent).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer YsBuf { uint16_t YS[]; };   // [n_tok * topk * hidden] BF16
+layout(set = 0, binding = 1) readonly buffer WtBuf { float WTS[]; };     // [n_tok * wt_stride] FP32
+layout(set = 0, binding = 2) readonly buffer PickBuf { uint PICKS[]; };  // [n_tok * pick_stride] u32
+layout(set = 0, binding = 3) readonly buffer UBuf { float U[]; };        // [n_layers * hidden * rank] FP32
+layout(set = 0, binding = 4) readonly buffer AlphaBuf { float RA[]; };   // [n_layers * n_expert] FP32
+layout(set = 0, binding = 5) buffer OutBuf { uint16_t OUT[]; };          // in: shared [n_tok * hidden], out: combined
+
+layout(push_constant) uniform PC {
+    uint hidden;      // 2048
+    uint topk;        // <= 16 (8 for Qwen4)
+    uint rank;        // <= 8 (3 for Qwen4 Heretic)
+    uint wt_stride;   // floats between tokens (PICKS_STRIDE_B/4 = 64 for M2/MB, 0 for M1)
+    uint pick_stride; // uints between tokens (PICKS_STRIDE_B/4 = 64 for M2/MB, 0 for M1)
+    uint u_off;       // float offset into U[] for this layer
+    uint ra_off;      // float offset into RA[] for this layer
+    float scale;      // global Heretic scale (default 1.0)
+} pc;
+
+shared float s_red[8 * 256];
+
+void main() {
+    uint tok = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint tk = min(pc.topk, 16u);
+    uint r = min(pc.rank, 8u);
+
+    uint ys_base = tok * pc.topk * pc.hidden;
+    uint wt_base = tok * pc.wt_stride;
+    uint pk_base = tok * pc.pick_stride;
+    uint out_base = tok * pc.hidden;
+
+    float ws[16];
+    float was[16];
+    for (uint s = 0u; s < tk; ++s) {
+        float w = WTS[wt_base + s];
+        uint e = PICKS[pk_base + s];
+        ws[s] = w;
+        was[s] = w * RA[pc.ra_off + e];
+    }
+    float w_sh = WTS[wt_base + pc.topk];
+
+    float p[8];
+    for (uint k = 0u; k < 8u; ++k) p[k] = 0.0;
+
+    float s0_reg[8];
+    for (uint i = 0u, d = tid; d < pc.hidden; d += 256u, ++i) {
+        float s0 = 0.0;
+        float s1 = 0.0;
+        for (uint s = 0u; s < tk; ++s) {
+            float yv = bf(YS[ys_base + s * pc.hidden + d]);
+            s0 = fma(yv, ws[s], s0);
+            s1 = fma(yv, was[s], s1);
+        }
+        if (i < 8u) s0_reg[i] = s0;
+        uint u_row = pc.u_off + d * r;
+        for (uint k = 0u; k < r; ++k) {
+            p[k] = fma(U[u_row + k], s1, p[k]);
+        }
+    }
+
+    for (uint k = 0u; k < r; ++k) {
+        s_red[k * 256u + tid] = p[k];
+    }
+    barrier();
+
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            for (uint k = 0u; k < r; ++k) {
+                s_red[k * 256u + tid] += s_red[k * 256u + tid + stride];
+            }
+        }
+        barrier();
+    }
+
+    float coeff[8];
+    for (uint k = 0u; k < r; ++k) coeff[k] = s_red[k * 256u];
+
+    for (uint i = 0u, d = tid; d < pc.hidden; d += 256u, ++i) {
+        float s0;
+        if (i < 8u) {
+            s0 = s0_reg[i];
+        } else {
+            s0 = 0.0;
+            for (uint s = 0u; s < tk; ++s) {
+                s0 = fma(bf(YS[ys_base + s * pc.hidden + d]), ws[s], s0);
+            }
+        }
+        uint u_row = pc.u_off + d * r;
+        float proj = 0.0;
+        for (uint k = 0u; k < r; ++k) {
+            proj = fma(coeff[k], U[u_row + k], proj);
+        }
+        float val = fma(-pc.scale, proj, s0);
+        val = fma(bf(OUT[out_base + d]), w_sh, val);
+        OUT[out_base + d] = to_bf16(val);
+    }
+}
