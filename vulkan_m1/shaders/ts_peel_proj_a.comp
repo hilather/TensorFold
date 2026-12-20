@@ -1,0 +1,79 @@
+#version 450
+#include "common.glsl"
+
+// Per-expert FP16 low-rank sidecar Stage 1: Z = A[e] * X for unique routed experts in UNION[0..n_uniq-1].
+// Subgroup-size-independent 64-thread shared-memory reduction (Adreno & desktop Vulkan safe).
+//   mode == 0 (gate+up): n_projs = 2, X is FP32 [2][k] (pos 0 at 0, pos 1 at k),
+//                        A_gate starts at pc.a0_off, A_up starts at pc.a1_off (uint16_t offsets).
+//                        Z[(u * 2 + pos) * (2 * r) + proj * r + j]
+//   mode == 1 (down):    n_projs = 1, X is FP32 [2*topk][k] (pos 0 at ent.y*k, pos 1 at (topk+ent.z)*k),
+//                        A_down starts at pc.a0_off (uint16_t offset).
+//                        Z[(u * 2 + pos) * r + j]
+// Dispatch: (n_projs * rank, n_uniq, 1), local_size_x = 64.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly  buffer XBuf     { float    X[];     };
+layout(set = 0, binding = 1) readonly  buffer ABuf     { uint16_t A[];     };
+layout(set = 0, binding = 2) readonly  buffer UnionBuf { uvec4    UNION[]; };
+layout(set = 0, binding = 3) writeonly buffer ZBuf     { float    Z[];     };
+
+layout(push_constant) uniform PC {
+    uint n_uniq;
+    uint topk;
+    uint k;      // input dim (d_model for gate/up, d_ff for down)
+    uint rank;   // r
+    uint e_lr;   // experts stored in A
+    uint mode;   // 0 = gate+up (2 projs), 1 = down (1 proj)
+    uint a0_off; // uint16_t offset of gate_A (mode=0) or down_A (mode=1)
+    uint a1_off; // uint16_t offset of up_A (mode=0)
+} pc;
+
+shared float sh0[64];
+shared float sh1[64];
+
+float f16(uint16_t bits) {
+    return unpackHalf2x16(uint(bits)).x;
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint pj = gl_WorkGroupID.x;
+    uint u = gl_WorkGroupID.y;
+    uint n_projs = (pc.mode == 0u) ? 2u : 1u;
+    if (u >= pc.n_uniq || pj >= n_projs * pc.rank) return;
+
+    uint proj = pj / pc.rank;
+    uint j    = pj - proj * pc.rank;
+    uvec4 ent = UNION[u];
+    uint eid  = ent.w;
+    bool has0 = ent.y != 0xffffffffu;
+    bool has1 = ent.z != 0xffffffffu;
+
+    float acc0 = 0.0;
+    float acc1 = 0.0;
+    if (eid < pc.e_lr) {
+        uint a_base = ((proj == 0u) ? pc.a0_off : pc.a1_off) + (eid * pc.rank + j) * pc.k;
+        uint x0_off = (pc.mode == 0u) ? 0u : (ent.y * pc.k);
+        uint x1_off = (pc.mode == 0u) ? pc.k : ((pc.topk + ent.z) * pc.k);
+        for (uint i = t; i < pc.k; i += 64u) {
+            float av = f16(A[a_base + i]);
+            if (has0) acc0 = fma(av, X[x0_off + i], acc0);
+            if (has1) acc1 = fma(av, X[x1_off + i], acc1);
+        }
+    }
+    sh0[t] = acc0;
+    sh1[t] = acc1;
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (t < s) {
+            sh0[t] += sh0[t + s];
+            sh1[t] += sh1[t + s];
+        }
+        barrier();
+    }
+    if (t == 0u) {
+        uint stride = n_projs * pc.rank;
+        Z[(u * 2u + 0u) * stride + pj] = has0 ? sh0[0] : 0.0;
+        Z[(u * 2u + 1u) * stride + pj] = has1 ? sh1[0] : 0.0;
+    }
+}

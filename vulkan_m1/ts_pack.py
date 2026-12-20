@@ -354,9 +354,96 @@ def pack(gguf_path, out_path):
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, out_path)
+    pack_peel_sidecar(g, n_layers, n_exp, d_model, d_ff, os.path.join(os.path.dirname(os.path.abspath(out_path)), "peel_sidecar.bin"))
     print(f"[ts_pack] {n_layers} layers x {n_exp} experts, d_model {d_model}, d_ff {d_ff} -> {out_path} "
           f"({file_bytes / 2**30:.2f} GiB)")
     return entries
+
+
+def pack_peel_sidecar(g, n_layers, n_exp, d_model, d_ff, out_path):
+    """If the GGUF carries blk.{li}.ffn_{gate,up,down}_exps_lr_{a,b} (F16), emit TFTSPL1 peel_sidecar.bin."""
+    active = []
+    for li in range(n_layers):
+        ga = f"blk.{li}.ffn_gate_exps_lr_a"
+        if ga not in g.tensors:
+            continue
+        names = [
+            f"blk.{li}.ffn_gate_exps_lr_a", f"blk.{li}.ffn_gate_exps_lr_b",
+            f"blk.{li}.ffn_up_exps_lr_a",   f"blk.{li}.ffn_up_exps_lr_b",
+            f"blk.{li}.ffn_down_exps_lr_a", f"blk.{li}.ffn_down_exps_lr_b",
+        ]
+        for nm in names:
+            if nm not in g.tensors:
+                raise SystemExit(f"REFUSE: incomplete peel tensors at layer {li}: missing {nm}")
+            if g.tensors[nm][1] != 1:  # GGML_TYPE_F16
+                raise SystemExit(f"REFUSE: {nm} type {g.tensors[nm][1]} != F16 (1)")
+        dims_ga = g.tensors[ga][0]
+        r, e_lr = int(dims_ga[1]), int(dims_ga[2])
+        if int(dims_ga[0]) != d_model or r <= 0 or e_lr <= 0 or e_lr > n_exp:
+            raise SystemExit(f"REFUSE: {ga} dims {dims_ga} invalid for d_model={d_model}, n_exp={n_exp}")
+        active.append((li, r, e_lr, names))
+    if not active:
+        return None
+    rotated = bool(g.kv.get("tritspeed.peel.rotated", True))
+    p1_only = bool(g.kv.get("tritspeed.peel.1p_only", False))
+    gids = gear_table(g) if p1_only else None
+    # Vulkan shaders index peel buffers directly by eid in [0, n_exp), so expand 1p_only layers with zeros for 2p experts.
+    flags = 1 if rotated else 0
+    hdr = bytearray(64)
+    struct.pack_into("<8sIIIIII", hdr, 0, b"TFTSPL1\x00", 1, n_layers, n_exp, d_model, d_ff, flags)
+    tbl = bytearray(n_layers * 32)
+    a_chunks, b_chunks = [], []
+    a_off = b_off = 0
+    for li, r, e_lr, names in active:
+        if p1_only or e_lr != n_exp:
+            if not p1_only:
+                raise SystemExit(f"REFUSE: L{li} peel e_lr={e_lr} != n_exp={n_exp} without tritspeed.peel.1p_only")
+            emap = np.frombuffer(g.read(f"blk.{li}.ffn_exp_map"), "<i2").reshape(2, n_exp)
+            slot_to_eid = {}
+            for e in range(n_exp):
+                code = int(emap[0, e])
+                if gids.get((code >> 12) & 7) in ("ptq1_0", "tq1_0"):
+                    slot_to_eid[code & 0xFFF] = e
+            def _expand(raw_b, rows, cols):
+                src = np.frombuffer(raw_b, "<f2").reshape(e_lr, rows, cols)
+                dst = np.zeros((n_exp, rows, cols), dtype="<f2")
+                for sl, eid in slot_to_eid.items():
+                    if sl < e_lr:
+                        dst[eid] = src[sl]
+                return dst.tobytes()
+            ga_b = _expand(g.read(names[0]), r, d_model)
+            gb_b = _expand(g.read(names[1]), d_ff, r)
+            ua_b = _expand(g.read(names[2]), r, d_model)
+            ub_b = _expand(g.read(names[3]), d_ff, r)
+            da_b = _expand(g.read(names[4]), r, d_ff)
+            db_b = _expand(g.read(names[5]), d_model, r)
+            e_out = n_exp
+        else:
+            ga_b = g.read(names[0])
+            gb_b = g.read(names[1])
+            ua_b = g.read(names[2])
+            ub_b = g.read(names[3])
+            da_b = g.read(names[4])
+            db_b = g.read(names[5])
+            e_out = e_lr
+        struct.pack_into("<IIQQQ", tbl, li * 32, r, e_out, a_off, b_off, 0)
+        a_chunks.extend([ga_b, ua_b, da_b])
+        b_chunks.extend([gb_b, ub_b, db_b])
+        a_off += (len(ga_b) + len(ua_b) + len(da_b)) // 2
+        b_off += (len(gb_b) + len(ub_b) + len(db_b)) // 2
+    tmp = out_path + ".tmp"
+    with open(tmp, "wb") as f:
+        f.write(hdr)
+        f.write(tbl)
+        for ch in a_chunks:
+            f.write(ch)
+        for ch in b_chunks:
+            f.write(ch)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, out_path)
+    print(f"[ts_pack] wrote {out_path} ({len(active)}/{n_layers} peeled layers, {(a_off + b_off) * 2 / 1e6:.2f} MB)")
+    return out_path
 
 
 def read_pack_header(f):
