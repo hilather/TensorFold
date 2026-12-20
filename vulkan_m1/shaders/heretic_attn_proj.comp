@@ -1,0 +1,68 @@
+#version 450
+#include "common.glsl"
+
+// Runtime Heretic attention projection edit in place:
+//   y[t] <- to_bf16(bf(y[t]) - alpha * U * (U^T * bf(y[t])))
+// One 256-thread workgroup per token; subgroup-size-independent tree reduction (works on 32- and 64-lane GPUs).
+// Dispatch: (n_tok, 1, 1).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer YBuf { uint16_t Y[]; };          // [..., hidden] BF16 in-place
+layout(set = 0, binding = 1) readonly buffer UBuf { float U[]; };   // [n_layers * hidden * rank] FP32 row-major [d, k]
+
+layout(push_constant) uniform PC {
+    uint hidden;   // 2048
+    uint rank;     // <= 8 (3 for Qwen4 Heretic)
+    uint u_off;    // float offset into U[] for this layer
+    uint tok_off;  // token offset into Y[]
+    float alpha;   // alpha_attn * user_scale
+} pc;
+
+shared float s_red[8 * 256];
+
+void main() {
+    uint tok = pc.tok_off + gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint r = min(pc.rank, 8u);
+    uint y_base = tok * pc.hidden;
+
+    float p[8];
+    for (uint k = 0u; k < 8u; ++k) p[k] = 0.0;
+
+    float y_reg[8];
+    for (uint i = 0u, d = tid; d < pc.hidden; d += 256u, ++i) {
+        float yv = bf(Y[y_base + d]);
+        if (i < 8u) y_reg[i] = yv;
+        uint u_row = pc.u_off + d * r;
+        for (uint k = 0u; k < r; ++k) {
+            p[k] = fma(U[u_row + k], yv, p[k]);
+        }
+    }
+
+    for (uint k = 0u; k < r; ++k) {
+        s_red[k * 256u + tid] = p[k];
+    }
+    barrier();
+
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            for (uint k = 0u; k < r; ++k) {
+                s_red[k * 256u + tid] += s_red[k * 256u + tid + stride];
+            }
+        }
+        barrier();
+    }
+
+    float coeff[8];
+    for (uint k = 0u; k < r; ++k) coeff[k] = s_red[k * 256u];
+
+    for (uint i = 0u, d = tid; d < pc.hidden; d += 256u, ++i) {
+        float yv = (i < 8u) ? y_reg[i] : bf(Y[y_base + d]);
+        uint u_row = pc.u_off + d * r;
+        float proj = 0.0;
+        for (uint k = 0u; k < r; ++k) {
+            proj = fma(coeff[k], U[u_row + k], proj);
+        }
+        Y[y_base + d] = to_bf16(fma(-pc.alpha, proj, yv));
+    }
+}
