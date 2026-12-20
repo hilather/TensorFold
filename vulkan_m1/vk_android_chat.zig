@@ -25,6 +25,10 @@ fn loadSig() u64 {
     return h.final();
 }
 var live_stats: perf.LiveStats = .{};
+/// Largest window the app may ask for (TF_VK_MAX_CTX). KV cache: 11 attention layers x 2 KV heads x 256 x 2 (K, V) x f16.
+const MAX_CTX_LIMIT: u32 = 32768;
+const KV_BYTES_PER_TOKEN: u32 = 11 * 2 * 256 * 2 * 2;
+var prompt_total: u32 = 0;
 
 const Callback = *const fn (?*anyopaque, [*]const u8, usize) callconv(.c) void;
 
@@ -78,6 +82,32 @@ export fn tf_vk_chat_stats(out: ?*perf.TfStats) void {
     if (out) |dst| {
         dst.* = live_stats.load();
     }
+}
+
+/// Engine capabilities as JSON (app handoff section 4.2). Returns the length written, or -1 if it does not fit.
+export fn tf_vk_caps(model: [*:0]const u8, out: [*]u8, cap: usize) c_int {
+    _ = model;
+    var buf: [256]u8 = undefined;
+    const s = std.fmt.bufPrint(&buf, "{{\"vision\":false,\"image_max_pixels\":1003520,\"image_multiple\":32,\"max_ctx_limit\":{d},\"kv_bytes_per_token\":{d},\"vision_weight_bytes\":893142496}}", .{ MAX_CTX_LIMIT, KV_BYTES_PER_TOKEN }) catch return -1;
+    if (s.len > cap) return -1;
+    @memcpy(out[0..s.len], s);
+    return @intCast(s.len);
+}
+
+/// Exact prompt length the engine would build for these messages (template, thinking setting from the
+/// environment). Tokenizer only, no GPU; safe while a generation runs. Negative on error.
+export fn tf_vk_count_tokens(model: [*:0]const u8, messages: [*]const u8, len: usize) i64 {
+    const a = std.heap.c_allocator;
+    var threaded = std.Io.Threaded.init(a, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var prompt = renderMessages(a, io, std.mem.span(model), messages[0..len]) catch return -2;
+    defer prompt.deinit(a);
+    var tokenizer = tok.loadTokenizer(io, a, std.mem.span(model)) catch return -3;
+    defer tokenizer.deinit();
+    const ids = (if (prompt.spans.len == 0) tokenizer.encode(a, prompt.s) else tokenizer.encodeMasked(a, prompt.s, prompt.spans)) catch return -4;
+    defer a.free(ids);
+    return @intCast(ids.len);
 }
 
 export fn tf_chat_generate(model: [*:0]const u8, prompt: [*]const u8, len: usize, callback: Callback, ctx: ?*anyopaque) c_int {
@@ -142,7 +172,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
     const want_max_ctx: u32 = blk: {
         if (std.c.getenv("TF_VK_MAX_CTX")) |v| {
             const parsed = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 2048;
-            break :blk @max(@as(u32, 256), @min(@as(u32, 4096), parsed));
+            break :blk @max(@as(u32, 256), @min(MAX_CTX_LIMIT, parsed));
         }
         break :blk 2048;
     };
@@ -194,10 +224,12 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
     const t_loaded = nowNs();
     const hits0 = eng.ec.hits;
     const misses0 = eng.ec.misses;
+    prompt_total = @intCast(ids.len);
     live_stats.store(.{
         .pace_tps = perf.getGlobalPace(),
         .pinned_slots = @intCast(eng.ec.perm_pinned_count),
         .cache_slots = eng.ec.slots,
+        .prompt_tokens_total = prompt_total,
     });
 
     // Configure DRY repetition sampler from environment (mult=0/unset = off, zero GPU dispatch).
@@ -432,6 +464,8 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
                 .pace_tps = perf.getGlobalPace(),
                 .pinned_slots = @intCast(pinned_n),
                 .cache_slots = slots_n,
+                .prompt_tokens_done = prompt_total,
+                .prompt_tokens_total = prompt_total,
             });
         }
     }.call;

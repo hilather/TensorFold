@@ -28,6 +28,9 @@ pub const TfStats = extern struct {
     pace_tps: f32 = 0.0,
     pinned_slots: u32 = 0,
     cache_slots: u32 = 0,
+    /// Prompt reading progress for the app's long-document wait line (appended; older apps ignore them).
+    prompt_tokens_done: u32 = 0,
+    prompt_tokens_total: u32 = 0,
 };
 
 /// Thread-safe stats snapshot using a simple seq-lock so `tf_vk_chat_stats` can be called
